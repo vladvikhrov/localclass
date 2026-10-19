@@ -144,6 +144,7 @@ def test_student_sees_pin_card_and_no_teacher_controls(qapp, gui):
                           (node.session_id, node.device_id))
     node.store.db.execute("UPDATE sessions SET teacher_id='', teacher_public_key='' WHERE session_id=?",
                           (node.session_id,))
+    node.store.db.execute("DELETE FROM teachers WHERE session_id=?", (node.session_id,))   # роль — из списка преподавателей
     win.tabs.setCurrentIndex(TAB_SESSION)
     win.refresh_all()
     pump(qapp, 0.3)

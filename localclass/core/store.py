@@ -17,7 +17,7 @@ from typing import Any, Iterable
 
 from .dmcrypto import open_sealed
 from .events import Event, EventType, new_id, sign_event
-from .identity import Identity
+from .identity import Identity, fingerprint, unb64
 from .session import SEEN_TTL
 
 log = logging.getLogger("localclass.core.store")
@@ -67,6 +67,19 @@ CREATE TABLE IF NOT EXISTS tombstones (
     deleted_by  TEXT NOT NULL,
     lamport     INTEGER NOT NULL,
     PRIMARY KEY (object_id, object_type, session_id)
+);
+CREATE TABLE IF NOT EXISTS teachers (           -- кто вправе отдавать команды преподавателя (П4)
+    session_id  TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    granted_by  TEXT NOT NULL DEFAULT '',          -- '' — создатель урока
+    lamport     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, device_id)
+);
+CREATE TABLE IF NOT EXISTS held_events (        -- события без прав: в журнале есть, в проекциях нет
+    event_id    TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    lamport     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
@@ -414,6 +427,11 @@ class Store:
                 out.extend(self._row_event(r) for r in rows)
             return out, False
 
+    def set_local_pin_hash(self, session_id: str, pin_hash: str) -> None:
+        """Хеш PIN знает только создатель урока: по нему он проверяет запросы TEACHER_CLAIM."""
+        with self._lock:
+            self.db.execute("UPDATE sessions SET teacher_pin_hash=? WHERE session_id=?", (pin_hash, session_id))
+
     def has_unsigned_events(self, session_id: str) -> bool:
         """Урок начат версией без подписей: продолжать его нельзя — другие узлы такие события отвергнут."""
         with self._lock:
@@ -442,11 +460,67 @@ class Store:
         with self._lock:
             return self.db.execute("SELECT COUNT(*) FROM events WHERE session_id=?", (session_id,)).fetchone()[0]
 
+    # ------------------------------------------------------------------ права (docs/SECURITY_DESIGN.md, П4)
+    # Роль не заявляется, а вычисляется: преподаватели — создатель урока (его SESSION_CREATED подписан ключом
+    # teacher_public_key) и те, кому преподаватель выдал права TEACHER_GRANT. Правило применяет каждый узел,
+    # поэтому изменённый клиент может разослать команду, но её никто не выполнит.
+    TEACHER_ONLY = {EventType.CHANNEL_CREATED, EventType.CHANNEL_CLOSED, EventType.SESSION_CLOSED,
+                    EventType.PERMISSIONS_UPDATED, EventType.TEACHER_GRANT}
+
+    def is_teacher(self, session_id: str, device_id: str) -> bool:
+        with self._lock:
+            return self._is_teacher(session_id, device_id)
+
+    def _is_teacher(self, session_id: str, device_id: str) -> bool:
+        return bool(self.db.execute("SELECT 1 FROM teachers WHERE session_id=? AND device_id=?",
+                                    (session_id, device_id)).fetchone())
+
+    def is_held(self, event_id: str) -> bool:
+        with self._lock:
+            return bool(self.db.execute("SELECT 1 FROM held_events WHERE event_id=?", (event_id,)).fetchone())
+
+    @staticmethod
+    def _is_creator(ev: Event) -> bool:
+        try:
+            return fingerprint(unb64(str(ev.payload.get("teacher_public_key", "")))) == ev.device_id
+        except ValueError:
+            return False
+
+    def _hold(self, ev: Event, why: str) -> None:
+        """Событие остаётся в журнале (вектор синхронизации непрерывен), но не применяется — пока нет прав."""
+        self.db.execute("INSERT OR IGNORE INTO held_events (event_id, session_id, device_id, lamport) VALUES (?,?,?,?)",
+                        (ev.event_id, ev.session_id, ev.device_id, ev.lamport))
+        log.warning("event %s (%s) от %s не применено: %s", ev.event_id[:8], ev.type, ev.device_id[:8], why)
+
+    def _add_teacher(self, session_id: str, device_id: str, granted_by: str, lamport: int) -> None:
+        if self._is_teacher(session_id, device_id):
+            return
+        self.db.execute("INSERT INTO teachers (session_id, device_id, granted_by, lamport) VALUES (?,?,?,?)",
+                        (session_id, device_id, granted_by, lamport))
+        self.db.execute("UPDATE members SET role='teacher' WHERE session_id=? AND device_id=?", (session_id, device_id))
+        # команды, пришедшие раньше прав (или раньше SESSION_CREATED), применяются теперь
+        held = self.db.execute("SELECT event_id FROM held_events WHERE session_id=? AND device_id=? ORDER BY lamport",
+                               (session_id, device_id)).fetchall()
+        for (eid,) in held:
+            self.db.execute("DELETE FROM held_events WHERE event_id=?", (eid,))
+            r = self.db.execute("SELECT * FROM events WHERE event_id=?", (eid,)).fetchone()
+            if r:
+                self._apply(self._row_event(r))
+
+    def _owner_may_delete(self, ev: Event, table: str, id_col: str, owner_col: str, object_id: str) -> bool:
+        """Удалять своё может автор, чужое — преподаватель. Объект ещё не пришёл — решит tombstone при создании."""
+        r = self.db.execute(f"SELECT {owner_col} FROM {table} WHERE {id_col}=?", (object_id,)).fetchone()
+        return r is None or r[0] == ev.device_id or self._is_teacher(ev.session_id, ev.device_id)
+
     # ------------------------------------------------------------------ projections
-    def _tombstoned(self, session_id: str, object_type: str, object_id: str) -> bool:
-        return bool(self.db.execute(
-            "SELECT 1 FROM tombstones WHERE session_id=? AND object_type=? AND object_id=?",
-            (session_id, object_type, object_id)).fetchone())
+    def _tombstoned(self, session_id: str, object_type: str, object_id: str, author: str | None = None) -> bool:
+        """author — автор создаваемого объекта: удаление действительно, если его сделал автор или преподаватель."""
+        r = self.db.execute(
+            "SELECT deleted_by FROM tombstones WHERE session_id=? AND object_type=? AND object_id=?",
+            (session_id, object_type, object_id)).fetchone()
+        if r is None:
+            return False
+        return author is None or r[0] == author or self._is_teacher(session_id, r[0])
 
     def _tombstone(self, ev: Event, object_type: str, object_id: str) -> None:
         self.db.execute(
@@ -472,11 +546,21 @@ class Store:
         t = ev.type
         sid = ev.session_id
         try:
+            if t == EventType.SESSION_CREATED and not self._is_creator(ev):
+                # чужой SESSION_CREATED мог бы переписать урок (длительность, имя) — не применяем никогда
+                log.warning("event %s: SESSION_CREATED не от владельца ключа урока — проигнорирован", ev.event_id[:8])
+                return
+            if t in self.TEACHER_ONLY and not self._is_teacher(sid, ev.device_id):
+                self._hold(ev, "нет прав преподавателя")
+                return
             if t == EventType.MESSAGE_CREATED:
                 mid = str(p.get("message_id") or ev.event_id)
                 channel = str(p.get("channel", "general"))
                 text = str(p.get("text", ""))
-                deleted = 1 if self._tombstoned(sid, "message", mid) else 0
+                kind = str(p.get("kind", "message"))
+                if kind == "announcement" and not self._is_teacher(sid, ev.device_id):
+                    kind = "message"   # объявление — только от преподавателя; от остальных — обычное сообщение
+                deleted = 1 if self._tombstoned(sid, "message", mid, ev.device_id) else 0
                 if channel.startswith("dm:"):
                     if self.device_id not in channel.split(":")[1:]:
                         # чужая личка: в ленту не попадает; открытый текст (старый клиент) не храним
@@ -491,17 +575,20 @@ class Store:
                     "INSERT OR IGNORE INTO messages (message_id, session_id, channel, device_id, text, kind, to_device,"
                     " lamport, timestamp, event_id, deleted) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (mid, sid, channel, ev.device_id, "" if deleted else text,
-                     str(p.get("kind", "message")), p.get("to"), ev.lamport, ev.timestamp, ev.event_id, deleted))
+                     kind, p.get("to"), ev.lamport, ev.timestamp, ev.event_id, deleted))
                 if deleted:   # удаление пришло раньше самого сообщения
                     self._redact(sid, t, "message_id", mid, ("text", "enc"))
             elif t == EventType.MESSAGE_DELETED:
                 mid = str(p.get("message_id", ""))
+                if not self._owner_may_delete(ev, "messages", "message_id", "device_id", mid):
+                    self._hold(ev, "чужое сообщение может удалить только преподаватель")
+                    return
                 self._tombstone(ev, "message", mid)
                 self.db.execute("UPDATE messages SET deleted=1, text='' WHERE message_id=?", (mid,))
                 self._redact(sid, EventType.MESSAGE_CREATED, "message_id", mid, ("text", "enc"))
             elif t == EventType.LINK_CREATED:
                 lid = str(p.get("link_id") or ev.event_id)
-                deleted = 1 if self._tombstoned(sid, "link", lid) else 0
+                deleted = 1 if self._tombstoned(sid, "link", lid, ev.device_id) else 0
                 self.db.execute(
                     "INSERT OR IGNORE INTO links (link_id, session_id, channel, device_id, url, title, lamport, timestamp, deleted)"
                     " VALUES (?,?,?,?,?,?,?,?,?)",
@@ -511,12 +598,15 @@ class Store:
                     self._redact(sid, t, "link_id", lid, ("url", "title"))
             elif t == EventType.LINK_DELETED:
                 lid = str(p.get("link_id", ""))
+                if not self._owner_may_delete(ev, "links", "link_id", "device_id", lid):
+                    self._hold(ev, "чужую ссылку может удалить только преподаватель")
+                    return
                 self._tombstone(ev, "link", lid)
                 self.db.execute("UPDATE links SET deleted=1, url='', title='' WHERE link_id=?", (lid,))
                 self._redact(sid, EventType.LINK_CREATED, "link_id", lid, ("url", "title"))
             elif t == EventType.FILE_OFFERED:
                 fid = str(p.get("file_id") or ev.event_id)
-                deleted = 1 if self._tombstoned(sid, "file", fid) else 0
+                deleted = 1 if self._tombstoned(sid, "file", fid, ev.device_id) else 0
                 self.db.execute(
                     "INSERT OR IGNORE INTO shared_files (file_id, session_id, owner_id, channel, filename, size, chunk_size,"
                     " chunk_count, full_sha256, lamport, timestamp, deleted) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -525,17 +615,22 @@ class Store:
                      str(p.get("full_sha256", "")), ev.lamport, ev.timestamp, deleted))
             elif t == EventType.FILE_DELETED:
                 fid = str(p.get("file_id", ""))
+                if not self._owner_may_delete(ev, "shared_files", "file_id", "owner_id", fid):
+                    self._hold(ev, "чужой файл может удалить только преподаватель")
+                    return
                 self._tombstone(ev, "file", fid)
                 self.db.execute("UPDATE shared_files SET deleted=1 WHERE file_id=?", (fid,))
             elif t == EventType.USER_JOINED:
                 self.db.execute(
                     "INSERT INTO members (session_id, device_id, display_name, role, lamport, enc_pk) VALUES (?,?,?,?,?,?) "
                     "ON CONFLICT(session_id, device_id) DO UPDATE SET display_name=excluded.display_name,"
-                    " role=CASE WHEN excluded.lamport>=members.lamport THEN excluded.role ELSE members.role END,"
+                    " role=excluded.role,"
                     " enc_pk=CASE WHEN excluded.enc_pk<>'' AND excluded.lamport>=members.lamport"
                     "   THEN excluded.enc_pk ELSE members.enc_pk END,"
                     " left=0, lamport=MAX(members.lamport, excluded.lamport)",
-                    (sid, ev.device_id, str(p.get("display_name", ""))[:64], str(p.get("role", "student")), ev.lamport,
+                    # заявленная роль не важна: она вычисляется из списка преподавателей
+                    (sid, ev.device_id, str(p.get("display_name", ""))[:64],
+                     "teacher" if self._is_teacher(sid, ev.device_id) else "student", ev.lamport,
                      str(p.get("enc_pk", ""))[:64]))
             elif t == EventType.USER_LEFT:
                 self.db.execute(
@@ -560,7 +655,9 @@ class Store:
                     " teacher_pin_hash, teacher_id, teacher_name, joined_at) VALUES (?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(session_id) DO UPDATE SET name=excluded.name, code=excluded.code,"
                     " created_at=excluded.created_at, duration=excluded.duration, teacher_public_key=excluded.teacher_public_key,"
-                    " teacher_pin_hash=excluded.teacher_pin_hash, teacher_id=excluded.teacher_id,"
+                    # хеш PIN по сети больше не ходит — у создателя он записан локально, его не затираем
+                    " teacher_pin_hash=CASE WHEN excluded.teacher_pin_hash<>'' THEN excluded.teacher_pin_hash"
+                    "   ELSE sessions.teacher_pin_hash END, teacher_id=excluded.teacher_id,"
                     " teacher_name=excluded.teacher_name",
                     (sid, str(p.get("name", "")), str(p.get("code", "")), float(p.get("created_at", ev.timestamp)),
                      int(p.get("duration", 0)), str(p.get("teacher_public_key", "")), str(p.get("teacher_pin_hash", "")),
@@ -572,6 +669,11 @@ class Store:
                     self.db.execute("UPDATE sessions SET closed_at=COALESCE(closed_at, ?) WHERE session_id=?",
                                     (ev.timestamp, sid))
                     self.db.execute("UPDATE seen_sessions SET closed=1 WHERE session_id=?", (sid,))
+                self._add_teacher(sid, ev.device_id, "", ev.lamport)
+            elif t == EventType.TEACHER_GRANT:
+                target = str(p.get("device_id", ""))
+                if target:
+                    self._add_teacher(sid, target, ev.device_id, ev.lamport)
             elif t == EventType.SESSION_CLOSED:
                 # tombstone, чтобы закрытая сессия не «ожила» из пришедшего позже SESSION_CREATED
                 self._tombstone(ev, "session", sid)
@@ -583,8 +685,7 @@ class Store:
                     sets, args = [], []
                     if "blocked" in p:
                         sets.append("blocked=?"); args.append(1 if p["blocked"] else 0)
-                    if "role" in p:
-                        sets.append("role=?"); args.append(str(p["role"]))
+                    # роль через PERMISSIONS_UPDATED больше не меняется — только TEACHER_GRANT
                     if sets:
                         self.db.execute(
                             "INSERT OR IGNORE INTO members (session_id, device_id, lamport) VALUES (?,?,0)", (sid, target))
@@ -821,7 +922,7 @@ class Store:
             for sid in closed:
                 self.db.execute("BEGIN")
                 for table in ("events", "messages", "links", "channels", "members", "tombstones", "vectors",
-                              "counters", "shared_files", "transfers", "seen_sessions"):
+                              "teachers", "held_events", "counters", "shared_files", "transfers", "seen_sessions"):
                     n += self.db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,)).rowcount
                 self.db.execute("DELETE FROM chunk_hashes WHERE transfer_id NOT IN (SELECT transfer_id FROM transfers)")
                 self.db.execute("DELETE FROM file_chunks WHERE file_id NOT IN (SELECT file_id FROM shared_files)")

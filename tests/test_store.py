@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from localclass.core.events import Event, EventType
+from localclass.core.identity import Identity
 from localclass.core.store import Store
 
 
@@ -64,8 +65,10 @@ def test_order_by_lamport_not_timestamp(tmp_path: Path):
 
 
 def test_retention(tmp_path: Path):
-    s = Store(tmp_path / "db", "me")
-    s.create_event("S", EventType.SESSION_CREATED, {"name": "x", "code": "A", "duration": 1, "created_at": 0})
+    me = Identity.load_or_create(tmp_path / "device.key")
+    s = Store(tmp_path / "db", me.device_id, me)
+    s.create_event("S", EventType.SESSION_CREATED, {"name": "x", "code": "A", "duration": 1, "created_at": 0,
+                                                    "teacher_public_key": me.public_key_b64})
     s.db.execute("UPDATE sessions SET closed_at=0 WHERE session_id='S'")
     assert s.apply_retention(30) > 0
     assert s.event_count("S") == 0 and s.get_session("S") is None

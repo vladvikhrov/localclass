@@ -20,7 +20,8 @@ from ..net import diagnostics
 from ..net.discovery import Discovery
 from ..net.interfaces import (interface_key, list_interfaces, local_addresses, preferred_interface,
                               virtual_interface_keys)
-from ..net.mesh import Mesh, PeerInfo
+from ..net.mesh import Mesh, PeerConnection, PeerInfo
+from ..net.protocol import MsgType, make_packet
 from ..testing.faults import FaultInjector
 from .dmcrypto import seal
 from .events import Event, EventType, new_id, verify_event
@@ -37,6 +38,15 @@ seclog = logging.getLogger("localclass.security.events")
 
 # Версия правил авто-выбора интерфейсов. 2: VPN со шлюзом по умолчанию и APIPA тоже отключаются.
 INTERFACE_RULES = 2
+CLAIM_TIMEOUT = 5.0            # ожидание ответа преподавателя на TEACHER_CLAIM
+GRANT_WAIT = 10.0              # ожидание TEACHER_GRANT после положительного ответа
+MAX_CLAIMS_PER_DEVICE = 5      # неверных PIN с одного компьютера за урок
+MAX_CLAIMS_TOTAL = 20          # неверных PIN за урок всего (новые ключи не дают новых попыток)
+CLAIM_ERRORS = {
+    "WRONG_PIN": "неверный PIN преподавателя",
+    "TOO_MANY": "слишком много неверных попыток PIN — права теперь можно выдать только с основного ноутбука "
+                "преподавателя (меню участника → «Сделать преподавателем»)",
+}
 RETENTION_CHECK = 6 * 3600   # как часто повторять очистку по сроку хранения, если приложение не перезапускают
 
 
@@ -100,10 +110,16 @@ class Node:
         self.gossip = Gossip(self)
         self.sync = Sync(self)
         self.transfers = TransferManager(self)
+        self.mesh.handlers[MsgType.TEACHER_CLAIM] = self._on_teacher_claim
+        self.mesh.handlers[MsgType.TEACHER_CLAIM_RESULT] = self._on_teacher_claim_result
+        self.mesh.on_connected.append(self._on_peer_connected)
         self.loop: asyncio.AbstractEventLoop | None = None
         self.started = False
         self._blocked_notice: set[str] = set()
-        self._pending_teacher_pin: str = ""     # PIN, введённый до прихода SESSION_CREATED через sync
+        self._pending_teacher_pin: str = ""     # PIN, который некому было проверить: повторим, когда преподаватель на связи
+        self._claiming = False
+        self._claim_waiters: dict[str, asyncio.Future] = {}
+        self._claim_failures: dict[str, int] = {}   # неверные PIN по компьютерам (у создателя урока)
         self._watchdog: asyncio.Task | None = None
         self._retention_at = 0.0
         log.info("LocalClass %s, device_id=%s, data=%s", __version__, self.device_id[:16], self.paths.root)
@@ -125,13 +141,10 @@ class Node:
 
     @property
     def role(self) -> str:
-        s = self.current_session()
-        if not s:
+        """Роль вычисляет хранилище — по тем же правилам, что и на всех остальных узлах (П4)."""
+        if not self.session_id:
             return "student"
-        if s.get("teacher_id") == self.device_id or (s.get("teacher_public_key") and s["teacher_public_key"] == self.identity.public_key_b64):
-            return "teacher"
-        m = self.store.member(self.session_id, self.device_id)
-        return m["role"] if m else "student"
+        return "teacher" if self.store.is_teacher(self.session_id, self.device_id) else "student"
 
     @property
     def is_teacher(self) -> bool:
@@ -262,18 +275,26 @@ class Node:
         elif t in (EventType.FILE_OFFERED, EventType.FILE_COMPLETED, EventType.FILE_FAILED, EventType.FILE_DELETED):
             cat = "files"
             text = f"{who}: {t.lower().replace('_', ' ')} {p.get('filename', p.get('file_id', ''))}"
+        elif t == EventType.TEACHER_GRANT:
+            cat = "session"
+            text = f"{who} выдал права преподавателя: {self._name_of(str(p.get('device_id', '')))}"
         elif t in (EventType.USER_JOINED, EventType.USER_LEFT, EventType.SESSION_CREATED, EventType.SESSION_CLOSED,
                    EventType.CHANNEL_CREATED, EventType.CHANNEL_CLOSED, EventType.PERMISSIONS_UPDATED):
             cat = "session"
             text = f"{who}: {t} {p.get('display_name') or p.get('name') or p.get('channel') or ''}"
         else:
             text = f"{who}: {t}"
+        if self.store.is_held(ev.event_id):
+            cat = "security"
+            text += " — не применено: нет прав преподавателя"
         # время самого события, а не приёма: история, пришедшая по sync, иначе вся помечается одной секундой
         self.eventlog.write(t, text, category=cat, device_id=ev.device_id, event_id=ev.event_id, ts=ev.timestamp)
-        if t == EventType.SESSION_CLOSED and not local:
+        if t == EventType.SESSION_CLOSED and not local and self.store.is_session_closed(ev.session_id):
             asyncio.create_task(self._on_remote_session_closed(ev.session_id))
-        elif t == EventType.SESSION_CREATED and not local and self._pending_teacher_pin:
-            asyncio.create_task(self._retry_pending_pin())
+        elif t in (EventType.SESSION_CREATED, EventType.TEACHER_GRANT) and not local:
+            if self.is_teacher and t == EventType.TEACHER_GRANT and p.get("device_id") == self.device_id:
+                self.bus.publish("role.changed", {"role": "teacher"})
+            self._kick_claim()   # список преподавателей изменился — отложенный PIN теперь есть кому проверить
 
     def _name_of(self, device_id: str) -> str:
         if device_id == self.device_id:
@@ -312,7 +333,9 @@ class Node:
         self.session_id = s["session_id"]
         self.settings.current_session_id = self.session_id
         self.save_settings()
+        pin_digest = s.pop("teacher_pin_hash")   # по сети не рассылаем: 4 цифры по хешу перебираются мгновенно
         await self.emit(EventType.SESSION_CREATED, s)
+        self.store.set_local_pin_hash(s["session_id"], pin_digest)
         await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
         await self.emit(EventType.CHANNEL_CREATED, {"channel": "task", "title": "Задания"})
         await self._session_changed()
@@ -336,11 +359,9 @@ class Node:
         for host, port in addresses or []:
             self.mesh.add_manual(host, port)
         self._pending_teacher_pin = (teacher_pin or "").strip()
-        role = "teacher" if self._verify_pending_pin() else "student"
-        await self.emit(EventType.USER_JOINED, self._joined_payload(role))
-        if role == "teacher":
-            self._pending_teacher_pin = ""
+        await self.emit(EventType.USER_JOINED, self._joined_payload(self.role))
         await self._session_changed()
+        self._kick_claim()
         return self.current_session() or {"session_id": session_id}
 
     async def join_by_code(self, code: str, teacher_pin: str = "") -> dict[str, Any]:
@@ -363,52 +384,128 @@ class Node:
         return await self.join_session(q["session_id"], q["session_name"], q["session_code"], q["teacher_public_key"],
                                        q["addresses"], teacher_pin=teacher_pin)
 
-    # ---------- роль преподавателя по PIN
-    def _verify_pending_pin(self) -> bool:
-        s = self.current_session()
-        if not s or not self._pending_teacher_pin:
-            return False
-        return check_pin(s["session_id"], self._pending_teacher_pin, s.get("teacher_pin_hash", ""))
+    # ---------- роль преподавателя со второго ноутбука (П4)
+    # PIN проверяет только ноутбук, на котором создан урок (хеш есть только у него), по зашифрованному
+    # каналу, и в ответ выпускает подписанный TEACHER_GRANT — его признают все узлы.
+    def _teacher_connections(self) -> list[PeerConnection]:
+        sid = self.session_id
+        return [c for c in self.mesh.connections.values() if sid and c.alive and self.store.is_teacher(sid, c.device_id)]
 
     def pin_is_known(self) -> bool:
-        """Известен ли локально хеш PIN (пришёл ли SESSION_CREATED) — иначе проверять нечего."""
-        s = self.current_session()
-        return bool(s and s.get("teacher_pin_hash"))
+        """Есть ли на связи преподаватель, который может проверить PIN."""
+        return bool(self._teacher_connections())
 
     async def claim_teacher(self, pin: str) -> bool:
-        """Заявить роль Teacher по PIN. Возвращает True при успехе; при неверном PIN — PermissionDenied."""
+        """Получить роль Teacher по PIN. True — права выданы; False — проверить пока некому (повторим сами);
+        неверный PIN или исчерпаны попытки — PermissionDenied."""
         s = self.current_session()
         if not s:
             raise PermissionDenied("нет активного урока")
         if self.is_teacher:
             return True
-        self._pending_teacher_pin = (pin or "").strip()
-        if not s.get("teacher_pin_hash"):
-            # данных урока ещё нет — запомним PIN и проверим, как только придёт SESSION_CREATED
-            await self.sync.probe_all()
-            self.bus.publish("role.pending", {"session_id": s["session_id"]})
-            return False
-        if not self._verify_pending_pin():
+        pin = (pin or "").strip()
+        if not pin:
+            raise PermissionDenied("введите PIN преподавателя")
+        result = await self._send_claim(pin)
+        if result == "ok":   # уведомление role.changed — по самому TEACHER_GRANT (_on_event_applied)
             self._pending_teacher_pin = ""
-            raise PermissionDenied("неверный PIN преподавателя")
-        self._pending_teacher_pin = ""
-        await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
-        self.bus.publish("role.changed", {"role": "teacher"})
-        log.info("роль Teacher подтверждена по PIN")
-        return True
+            log.info("роль Teacher выдана преподавателем по PIN")
+            return True
+        if result in CLAIM_ERRORS:
+            self._pending_teacher_pin = ""
+            raise PermissionDenied(CLAIM_ERRORS[result])
+        self._pending_teacher_pin = pin
+        self.bus.publish("role.pending", {"session_id": s["session_id"]})
+        return False
 
-    async def _retry_pending_pin(self) -> None:
-        """Вызывается после применения SESSION_CREATED: PIN мог быть введён раньше прихода данных урока."""
-        if not self._pending_teacher_pin or self.is_teacher:
+    async def _send_claim(self, pin: str) -> str:
+        """'ok' | 'WRONG_PIN' | 'TOO_MANY' | 'NO_VERIFIER'."""
+        verdicts = []
+        for c in self._teacher_connections():
+            pkt = make_packet(MsgType.TEACHER_CLAIM, self.device_id, {"session_id": self.session_id, "pin": pin})
+            fut = asyncio.get_running_loop().create_future()
+            self._claim_waiters[pkt["request_id"]] = fut
+            try:
+                if not await c.send(pkt):
+                    continue
+                reply = await asyncio.wait_for(fut, CLAIM_TIMEOUT)
+            except asyncio.TimeoutError:
+                continue
+            finally:
+                self._claim_waiters.pop(pkt["request_id"], None)
+            if reply.get("ok"):
+                end = time.monotonic() + GRANT_WAIT   # TEACHER_GRANT идёт обычным gossip
+                while time.monotonic() < end:
+                    if self.is_teacher:
+                        return "ok"
+                    await asyncio.sleep(0.05)
+                continue
+            verdicts.append(str(reply.get("reason", "")))
+        for reason in ("TOO_MANY", "WRONG_PIN"):
+            if reason in verdicts:
+                return reason
+        return "NO_VERIFIER"
+
+    def _kick_claim(self) -> None:
+        if self._pending_teacher_pin and not self._claiming and not self.is_teacher and self._teacher_connections():
+            asyncio.create_task(self._retry_claim(), name="teacher-claim")
+
+    async def _retry_claim(self) -> None:
+        """PIN введён раньше, чем появился тот, кто может его проверить (данные урока ещё не пришли и т.п.)."""
+        self._claiming = True
+        try:
+            pin = self._pending_teacher_pin
+            if not pin or self.is_teacher:
+                return
+            result = await self._send_claim(pin)
+            if result == "ok":
+                self._pending_teacher_pin = ""
+                log.info("роль Teacher выдана преподавателем по PIN (после подключения)")
+            elif result in CLAIM_ERRORS:
+                self._pending_teacher_pin = ""
+                self.bus.publish("role.rejected", {"reason": CLAIM_ERRORS[result]})
+        finally:
+            self._claiming = False
+
+    async def _on_peer_connected(self, conn: PeerConnection) -> None:
+        self._kick_claim()
+
+    async def _on_teacher_claim_result(self, conn: PeerConnection, packet: dict[str, Any]) -> None:
+        fut = self._claim_waiters.get(packet["request_id"])
+        if fut and not fut.done():
+            fut.set_result(packet["payload"])
+
+    async def _on_teacher_claim(self, conn: PeerConnection, packet: dict[str, Any]) -> None:
+        """Запрос роли по PIN от другого ноутбука. Проверяет только создатель урока, с лимитом попыток."""
+        p = packet["payload"]
+
+        async def reply(ok: bool, reason: str = "") -> None:
+            await conn.send(make_packet(MsgType.TEACHER_CLAIM_RESULT, self.device_id, {"ok": ok, "reason": reason},
+                                        packet["request_id"]))
+        s = self.current_session()
+        if not s or p.get("session_id") != self.session_id or not self.is_teacher or not s.get("teacher_pin_hash"):
+            await reply(False, "NO_VERIFIER")
             return
-        if self._verify_pending_pin():
-            self._pending_teacher_pin = ""
-            await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
-            self.bus.publish("role.changed", {"role": "teacher"})
-            log.info("роль Teacher подтверждена по PIN (после синхронизации урока)")
-        else:
-            self._pending_teacher_pin = ""
-            self.bus.publish("role.rejected", {"reason": "неверный PIN преподавателя"})
+        if self.store.is_teacher(self.session_id, conn.device_id):
+            await reply(True)
+            return
+        fails = self._claim_failures.get(conn.device_id, 0)
+        if fails >= MAX_CLAIMS_PER_DEVICE or sum(self._claim_failures.values()) >= MAX_CLAIMS_TOTAL:
+            seclog.warning("запрос роли преподавателя от %s отклонён: исчерпаны попытки PIN", conn.short)
+            await reply(False, "TOO_MANY")
+            return
+        if not check_pin(self.session_id, str(p.get("pin", "")), s["teacher_pin_hash"]):
+            self._claim_failures[conn.device_id] = fails + 1
+            seclog.warning("неверный PIN преподавателя от %s (попытка %d)", conn.short, fails + 1)
+            await reply(False, "WRONG_PIN")
+            return
+        await self.emit(EventType.TEACHER_GRANT, {"device_id": conn.device_id, "display_name": conn.display_name})
+        await reply(True)
+
+    async def grant_teacher(self, device_id: str) -> Event:
+        """Преподаватель сам выдаёт права участнику (например, своему второму ноутбуку) — без PIN."""
+        self._require_teacher()
+        return await self.emit(EventType.TEACHER_GRANT, {"device_id": device_id})
 
     # ---------- выход, завершение, автосброс
     def _joined_payload(self, role: str) -> dict[str, Any]:
@@ -478,6 +575,7 @@ class Node:
                 log.exception("session watchdog")
 
     async def _switch_session(self, new_id_: str | None) -> None:
+        self._claim_failures.clear()
         for c in list(self.mesh.connections.values()):
             c.close()
         self.session_id = new_id_

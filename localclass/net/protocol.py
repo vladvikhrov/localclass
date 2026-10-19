@@ -39,6 +39,9 @@ class MsgType:
     FILE_RESUME = "FILE_RESUME"
     FILE_FINISH = "FILE_FINISH"
     FILE_ABORT = "FILE_ABORT"
+    # Роль преподавателя (П4): PIN проверяет создатель урока по зашифрованному каналу
+    TEACHER_CLAIM = "TEACHER_CLAIM"
+    TEACHER_CLAIM_RESULT = "TEACHER_CLAIM_RESULT"
     # Служебные
     ERROR = "ERROR"
     PROTOCOL_VERSION_MISMATCH = "PROTOCOL_VERSION_MISMATCH"

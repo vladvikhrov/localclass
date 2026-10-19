@@ -36,6 +36,7 @@ class EventType:
     SESSION_CREATED = "SESSION_CREATED"
     SESSION_CLOSED = "SESSION_CLOSED"
     PERMISSIONS_UPDATED = "PERMISSIONS_UPDATED"
+    TEACHER_GRANT = "TEACHER_GRANT"          # преподаватель выдаёт права второму ноутбуку (после проверки PIN)
 
     # Поля-содержимое: затираются при удалении, в подпись входят через content_hash
     CONTENT_FIELDS = {MESSAGE_CREATED: ("text", "enc"), LINK_CREATED: ("url", "title")}
@@ -44,7 +45,7 @@ class EventType:
     KNOWN = {
         MESSAGE_CREATED, MESSAGE_DELETED, LINK_CREATED, LINK_DELETED, FILE_OFFERED, FILE_COMPLETED,
         FILE_FAILED, FILE_DELETED, USER_JOINED, USER_LEFT, CHANNEL_CREATED, CHANNEL_CLOSED,
-        SESSION_CREATED, SESSION_CLOSED, PERMISSIONS_UPDATED,
+        SESSION_CREATED, SESSION_CLOSED, PERMISSIONS_UPDATED, TEACHER_GRANT,
     }
 
 

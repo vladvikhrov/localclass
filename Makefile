@@ -33,8 +33,9 @@ release:         ## выпустить версию: тег vX.Y.Z → GitHub Ac
 	@v=$$($(PY) -c "import localclass;print(localclass.__version__)"); \
 	git rev-parse "v$$v" >/dev/null 2>&1 && { echo "Тег v$$v уже существует: поднимите версию в localclass/__init__.py и pyproject.toml"; exit 1; } || true; \
 	git push origin main && git tag -a "v$$v" -m "LocalClass $$v" && git push origin "v$$v" && \
+	repo=$$(git remote get-url origin | sed -E 's#^[^:]+:(//[^/]+/)?##; s#\.git$$##') && \
 	echo "Тег v$$v отправлен. Через ~10 минут установщик появится здесь:" && \
-	echo "  https://github.com/vladvikhrov/localclass/releases/tag/v$$v"
+	echo "  https://github.com/$$repo/releases/tag/v$$v"
 
 clean:
 	rm -rf run build dist .pytest_cache; find . -name __pycache__ -type d -exec rm -rf {} +

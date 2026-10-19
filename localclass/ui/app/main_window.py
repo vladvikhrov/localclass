@@ -496,7 +496,8 @@ class ActiveLessonPage(QWidget):
             if ok:
                 self.win.toast.show_message("Права преподавателя подтверждены", "ok")
             else:
-                self.win.toast.show_message("Проверяем PIN — ждём данные урока от преподавателя…", "info")
+                self.win.toast.show_message("PIN проверит ноутбук, на котором создан урок, — "
+                                            "ждём, когда он будет на связи…", "info")
             self.win.refresh_all()
         self.win.bridge.call(self.node.claim_teacher(pin), done,
                              lambda m: self.win.toast.show_message(m, "error"))
@@ -769,6 +770,10 @@ class MainWindow(QMainWindow):
                            lambda: self.bridge.call(self.node.set_blocked(did, not m.get("blocked")),
                                                     lambda _: self.refresh_members(),
                                                     lambda msg: self.toast.show_message(msg, "error")))
+            if m.get("role") != "teacher":
+                menu.addAction("Сделать преподавателем",
+                               lambda: self.bridge.call(self.node.grant_teacher(did), lambda _: self.refresh_members(),
+                                                        lambda msg: self.toast.show_message(msg, "error")))
         menu.exec(self.member_list.mapToGlobal(pos))
 
     def message_menu(self, pos) -> None:
@@ -1509,7 +1514,8 @@ class MainWindow(QMainWindow):
         elif topic == "role.rejected":
             self.toast.show_message(data.get("reason", "PIN не подошёл"), "error", 6000)
         elif topic == "role.pending":
-            self.toast.show_message("Ждём данные урока от преподавателя, чтобы проверить PIN…", "info")
+            self.toast.show_message("PIN проверит ноутбук, на котором создан урок, — ждём, когда он будет на связи…",
+                                    "info")
         elif topic == "settings.theme":
             QApplication.instance().setStyleSheet(qss(data["theme"]))
             self.apply_theme_assets(data["theme"])
