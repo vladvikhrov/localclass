@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QTableWidgetItem, QTabWidget, QTextBrowser, QTextEdit, QVBoxLayout, QWidget)
 
 from ... import __version__
-from ...core.session import DEFAULT_PIN, remaining_seconds
+from ...core.session import generate_pin, remaining_seconds
 from ...core.store import Bitmap
+from ...privacy import NOTICE_VERSION
 from .bridge import Bridge
+from .privacy_dialog import PrivacyDialog
 from .qr import QRDialog
 from .style import link_color, qss, rich_text_css
 from .widgets import (DropZone, LinkCard, Section, SessionCard, Toast, ask_files, button, card, cell_widget,
@@ -210,7 +212,7 @@ class LoginPage(QWidget):
         self.topic_edit.setPlaceholderText("Например: Алгоритмы и структуры данных")
         self.topic_edit.setMinimumHeight(40)
         form.addRow("Тема урока", self.topic_edit)
-        self.create_pin = QLineEdit(DEFAULT_PIN)
+        self.create_pin = QLineEdit(generate_pin())
         self.create_pin.setObjectName("pinInput")
         self.create_pin.setMaxLength(12)
         self.create_pin.setMinimumHeight(40)
@@ -224,7 +226,8 @@ class LoginPage(QWidget):
         form.addRow("Длительность", self.duration)
         cl.addLayout(form)
         cl.addWidget(label("PIN нужен, только чтобы получить права преподавателя с другого ноутбука. "
-                           "Ученикам он не требуется.", "muted", wrap=True))
+                           "Запомните его или задайте свой — не короче 4 символов. Ученикам он не требуется.",
+                           "muted", wrap=True))
         self.create_btn = button("Начать урок", "primaryButton", self.create_session, min_height=46)
         cl.addWidget(self.create_btn)
         lay.addWidget(create)
@@ -600,6 +603,15 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.refresh_periodic)
         self.timer.start(2000)
         self.refresh_all()
+        if self.node.settings.privacy_notice_seen < NOTICE_VERSION:
+            QTimer.singleShot(0, self.show_privacy_notice)
+
+    def show_privacy_notice(self) -> None:
+        """Экран прозрачности: при первом запуске (и когда текст поменялся) и по кнопке в настройках."""
+        dlg = PrivacyDialog(self.node, self)
+        dlg.accepted.connect(lambda: self._set_setting("privacy_notice_seen", NOTICE_VERSION))
+        dlg.open()   # не exec(): не блокируем цикл событий (и автотесты)
+        self.privacy_dialog = dlg
 
     # ---------------- вкладка «Урок»
     def _build_session_tab(self) -> QWidget:
@@ -1240,9 +1252,8 @@ class MainWindow(QMainWindow):
         self.log_filter.setMinimumHeight(36)
         self.log_filter.textChanged.connect(self.refresh_logs)
         row.addWidget(self.log_filter, 1)
-        row.addWidget(button("Папка логов", "",
-                             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.node.paths.logs))),
-                             min_height=36))
+        row.addWidget(button("Выгрузить журналы…", "", self.export_logs,
+                             tooltip="Сохранить журналы в zip-архив. Каждая выгрузка записывается.", min_height=36))
         lay.addLayout(row)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -1250,6 +1261,14 @@ class MainWindow(QMainWindow):
         self.log_view.setMaximumBlockCount(5000)
         lay.addWidget(self.log_view, 1)
         return w
+
+    def export_logs(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Куда выгрузить журналы", str(self.node.paths.files))
+        if not path:
+            return
+        self.bridge.call(self.node.export_logs(path),
+                         lambda r: self.toast.show_message(f"Журналы выгружены: {r['path']}", "ok", 6000),
+                         lambda m: self.toast.show_message(f"Не удалось выгрузить журналы: {m}", "error"))
 
     def refresh_logs(self) -> None:
         cat_map = {"Сеть": "net", "Файлы": "files", "Чат": "chat", "Урок": "session", "Безопасность": "security"}
@@ -1319,6 +1338,7 @@ class MainWindow(QMainWindow):
         self.set_auto.setChecked(self.node.settings.auto_accept_files)
         self.set_auto.toggled.connect(lambda v: self._set_setting("auto_accept_files", v))
         uf.addRow(self.set_auto)
+        uf.addRow(button("Что хранится на этом компьютере", "", self.show_privacy_notice, min_height=38))
         lay.addWidget(user)
 
         self.adv = Section("Для системных администраторов")

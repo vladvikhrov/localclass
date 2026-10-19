@@ -7,6 +7,8 @@
 Так resume после обрыва, закрытия приложения и перезагрузки — один и тот же путь кода.
 
 Фреймы файлового соединения: length-prefix + 1 байт типа (0x00 JSON, 0x01 бинарный чанк: 4 байта index + данные).
+Соединение открывается тем же рукопожатием, что и управляющее (Mesh.open_file_channel), и шифруется целиком:
+и запрос, и манифест, и содержимое чанков. Отдающий узел знает, кому отдаёт, — по ключу, а не по полю пакета.
 """
 from __future__ import annotations
 
@@ -20,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 from ..core.events import EventType
 from ..core.store import Bitmap
 from ..net.protocol import MsgType, ProtocolError, decode_packet, encode_packet, make_packet
-from ..net.transport import (FRAME_BINARY, FRAME_JSON, ConnectionClosed, close_writer, read_frame, write_frame)
+from ..net.mesh import HandshakeError
+from ..net.transport import FRAME_BINARY, FRAME_JSON, Channel, ConnectionClosed
 from .manifest import Manifest, build_manifest, chunk_range, file_sha256, sha256_hex, verify_existing_chunks
 from .storage import atomic_move, free_space, prepare_temp, sanitize_filename, storage_usage, unique_path
 
@@ -78,15 +81,15 @@ class Progress:
                 "percent": (100.0 * self.done / self.total) if self.total else 100.0}
 
 
-async def _read(reader: asyncio.StreamReader, max_size: int) -> tuple[bytes, bytes]:
-    frame = await asyncio.wait_for(read_frame(reader, max_size), FILE_IO_TIMEOUT)
+async def _read(ch: Channel, max_size: int) -> tuple[bytes, bytes]:
+    frame = await asyncio.wait_for(ch.read_frame(max_size), FILE_IO_TIMEOUT)
     if not frame:
         raise ProtocolError("пустой фрейм")
     return frame[:1], frame[1:]
 
 
-async def _send_json(writer: asyncio.StreamWriter, packet: dict[str, Any]) -> None:
-    await write_frame(writer, FRAME_JSON + encode_packet(packet))
+async def _send_json(ch: Channel, packet: dict[str, Any]) -> None:
+    await ch.write_frame(FRAME_JSON + encode_packet(packet))
 
 
 class TransferManager:
@@ -262,12 +265,15 @@ class TransferManager:
         host, port = addr
         tid = t["transfer_id"]
         max_frame = self.limits.max_chunk_size + 16
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 5)
+        try:
+            ch = await self.node.mesh.open_file_channel(host, port, t["peer_id"])
+        except HandshakeError as e:
+            raise ConnectionClosed(str(e)) from e
         try:
             bitmap = Bitmap(t["chunk_count"], t["received_chunks"])
-            await _send_json(writer, make_packet(MsgType.FILE_RESUME, self.node.device_id, {
+            await _send_json(ch, make_packet(MsgType.FILE_RESUME, self.node.device_id, {
                 "file_id": t["file_id"], "transfer_id": tid, "have": bitmap.hex(), "session_id": t["session_id"]}))
-            kind, body = await _read(reader, max_frame)
+            kind, body = await _read(ch, max_frame)
             if kind != FRAME_JSON:
                 raise ProtocolError("ожидали JSON-пакет")
             pkt = decode_packet(body)
@@ -317,12 +323,12 @@ class TransferManager:
                     if not missing:
                         break
                     before = len(missing)
-                    await _send_json(writer, make_packet(MsgType.FILE_ACCEPT, self.node.device_id,
+                    await _send_json(ch, make_packet(MsgType.FILE_ACCEPT, self.node.device_id,
                                                          {"transfer_id": tid, "missing": missing}))
                     got_in_round = 0
                     expected = set(missing)
                     while True:
-                        kind, body = await _read(reader, max_frame)
+                        kind, body = await _read(ch, max_frame)
                         if kind == FRAME_BINARY:
                             (idx,) = IDX.unpack(body[:4])
                             data = body[4:]
@@ -341,7 +347,7 @@ class TransferManager:
                             if got_in_round % ack_every == 0 or not expected:
                                 fh.flush()
                                 self.node.store.update_transfer(tid, received_chunks=bitmap.hex())
-                                await _send_json(writer, make_packet(MsgType.FILE_CHUNK_ACK, self.node.device_id,
+                                await _send_json(ch, make_packet(MsgType.FILE_CHUNK_ACK, self.node.device_id,
                                                                      {"transfer_id": tid, "received": got_in_round}))
                             self._publish_progress(t, prog, "in", t["peer_id"])
                         else:
@@ -374,7 +380,7 @@ class TransferManager:
             self.node.store.update_transfer(tid, status="done", final_path=str(final), error=None)
             self.node.store.set_file_local_path(t["file_id"], str(final))
             self._publish_progress(t, prog, "in", t["peer_id"], force=True)
-            await _send_json(writer, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid, "ok": True}))
+            await _send_json(ch, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid, "ok": True}))
             await self.node.emit(EventType.FILE_COMPLETED, {"file_id": t["file_id"], "from": t["peer_id"], "filename": t["filename"]})
             self.node.eventlog.write(EventType.FILE_COMPLETED, f"получен файл {final.name} ({manifest.size} байт)", category="files")
             self.node.bus.publish("transfer.done", {"transfer_id": tid, "file_id": t["file_id"], "path": str(final),
@@ -382,40 +388,39 @@ class TransferManager:
             log.info("файл %s получен целиком (%d байт) → %s", t["filename"], manifest.size, final)
             return "done"
         finally:
-            await close_writer(writer)
+            await ch.close()
 
     # ------------------------------------------------------------------ отдача (serve)
-    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, first: dict[str, Any]) -> None:
+    async def serve(self, ch: Channel, first: dict[str, Any], peer_id: str) -> None:
+        """peer_id — подтверждённый рукопожатием device_id запросившего."""
         p = first["payload"]
         file_id = str(p.get("file_id", ""))
-        peer_id = str(first["sender_id"])
         f = self.node.store.shared_file(file_id)
         try:
             if not f or not f.get("local_path") or not Path(f["local_path"]).is_file():
-                await _send_json(writer, make_packet(MsgType.FILE_REJECT, self.node.device_id, {"reason": "NOT_FOUND"}))
+                await _send_json(ch, make_packet(MsgType.FILE_REJECT, self.node.device_id, {"reason": "NOT_FOUND"}))
                 return
             if self._out_active >= self.limits.max_concurrent_outgoing:
-                await _send_json(writer, make_packet(MsgType.FILE_REJECT, self.node.device_id,
+                await _send_json(ch, make_packet(MsgType.FILE_REJECT, self.node.device_id,
                                                      {"reason": "BUSY", "retry_after": BUSY_RETRY}))
                 log.info("отдача %s для %s отложена: лимит одновременных исходящих", f["filename"], peer_id[:8])
                 return
             self._out_active += 1
             try:
                 async with self._out_sem:
-                    await self._serve_file(reader, writer, f, peer_id, p)
+                    await self._serve_file(ch, f, peer_id, p)
             finally:
                 self._out_active -= 1
         except (ConnectionClosed, asyncio.TimeoutError, ProtocolError, OSError) as e:
             log.info("отдача %s для %s прервана: %s", f["filename"] if f else file_id, peer_id[:8], e or "timeout")
         finally:
-            await close_writer(writer)
+            await ch.close()
 
-    async def _serve_file(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, f: dict[str, Any],
-                          peer_id: str, req: dict[str, Any]) -> None:
+    async def _serve_file(self, ch: Channel, f: dict[str, Any], peer_id: str, req: dict[str, Any]) -> None:
         hashes = self.node.store.file_chunks(f["file_id"])
         manifest = Manifest(file_id=f["file_id"], filename=f["filename"], size=f["size"], chunk_size=f["chunk_size"],
                             chunk_count=f["chunk_count"], full_sha256=f["full_sha256"], chunk_hashes=hashes)
-        await _send_json(writer, make_packet(MsgType.FILE_OFFER, self.node.device_id, manifest.to_dict()))
+        await _send_json(ch, make_packet(MsgType.FILE_OFFER, self.node.device_id, manifest.to_dict()))
         tid = str(req.get("transfer_id") or f"out-{f['file_id'][:8]}-{peer_id[:8]}")
         t = {"transfer_id": f"out:{tid}", "file_id": f["file_id"], "peer_id": peer_id, "direction": "out", "status": "active",
              "filename": f["filename"], "size": f["size"], "chunk_size": f["chunk_size"], "chunk_count": f["chunk_count"],
@@ -437,7 +442,7 @@ class TransferManager:
             nonlocal acked
             try:
                 while True:
-                    kind, body = await _read(reader, max_frame)
+                    kind, body = await _read(ch, max_frame)
                     if kind != FRAME_JSON:
                         continue
                     pkt = decode_packet(body)
@@ -481,11 +486,11 @@ class TransferManager:
                         data = fh.read(ln)
                         if not await self.node.faults.outbound(self.node.device_id, peer_id):
                             continue   # fault injection: чанк «потерян», получатель запросит повторно
-                        await write_frame(writer, FRAME_BINARY + IDX.pack(idx) + data)   # drain() = backpressure
+                        await ch.write_frame(FRAME_BINARY + IDX.pack(idx) + data)   # drain() = backpressure
                         sent += 1
                         prog.add(ln)
                         self._publish_progress(t, prog, "out", peer_id)
-                    await _send_json(writer, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid}))
+                    await _send_json(ch, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid}))
             self.node.store.update_transfer(t["transfer_id"], status="done")
             self._publish_progress(t, prog, "out", peer_id, force=True)
             log.info("отдача %s для %s завершена", f["filename"], peer_id[:8])

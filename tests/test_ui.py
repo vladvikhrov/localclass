@@ -375,3 +375,17 @@ def test_downloads_dir_defaults_to_user_downloads(tmp_path, monkeypatch):
         assert node.paths.files == expected
     finally:
         node.store.close()
+
+
+def test_privacy_notice_shown_once(qapp, gui):
+    """Экран «что хранится на компьютере» — при первом запуске; после «Понятно» больше не показывается."""
+    node, bridge, win = gui("A")
+    wait_for(qapp, lambda: getattr(win, "privacy_dialog", None) is not None and win.privacy_dialog.isVisible(),
+             msg="экран прозрачности не показан при первом запуске")
+    text = win.privacy_dialog.view.toPlainText()
+    assert "зашифровано" in text and "кто, кому и когда" in text and "без текста сообщений" in text and str(node.paths.root) in text
+    win.privacy_dialog.accept()
+    pump(qapp, 0.2)
+    from localclass.config import Settings
+    from localclass.privacy import NOTICE_VERSION
+    assert Settings.load(node.paths.settings_file).privacy_notice_seen == NOTICE_VERSION

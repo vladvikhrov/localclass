@@ -15,25 +15,29 @@ from .. import __version__
 from ..bus import EventBus
 from ..config import Limits, NodeConfig, Paths, Settings, default_downloads_dir
 from ..files.transfer import TransferManager
-from ..logs import EventLog, setup_app_logging
+from ..logs import EventLog, export_logs, prune_logs, scrub_event_logs, setup_app_logging
 from ..net import diagnostics
 from ..net.discovery import Discovery
 from ..net.interfaces import (interface_key, list_interfaces, local_addresses, preferred_interface,
                               virtual_interface_keys)
 from ..net.mesh import Mesh, PeerInfo
 from ..testing.faults import FaultInjector
-from .events import Event, EventType, new_id
+from .dmcrypto import seal
+from .events import Event, EventType, new_id, verify_event
 from .gossip import Gossip
 from .identity import Identity
-from .session import (DEFAULT_PIN, SEEN_TTL, check_pin, is_expired, new_session, normalize_code,
+from .session import (SEEN_TTL, check_pin, generate_pin, is_expired, new_session, normalize_code,
+                      pin_problem,
                       parse_qr, qr_payload, remaining_seconds)
 from .store import Store
 from .sync import Sync
 
 log = logging.getLogger("localclass.core.node")
+seclog = logging.getLogger("localclass.security.events")
 
 # Версия правил авто-выбора интерфейсов. 2: VPN со шлюзом по умолчанию и APIPA тоже отключаются.
 INTERFACE_RULES = 2
+RETENTION_CHECK = 6 * 3600   # как часто повторять очистку по сроку хранения, если приложение не перезапускают
 
 
 class PermissionDenied(Exception):
@@ -65,11 +69,18 @@ class Node:
         self.bus = EventBus()
         self.app_log = setup_app_logging(self.paths.logs, self.bus, label=f"[{config.device_label}] " if config.device_label else "")
         self.eventlog = EventLog(self.paths.logs, self.bus.publish)
+        if not self.settings.eventlog_scrubbed:
+            # журналы прежних версий содержали тексты сообщений, в том числе личных
+            n = scrub_event_logs(self.paths.logs)
+            self.settings.eventlog_scrubbed = 1
+            self.save_settings()
+            if n:
+                log.info("из старых журналов событий удалены тексты сообщений: %s строк", n)
         self.identity = Identity.load_or_create(self.paths.key_file)
         self.device_id = self.identity.device_id
         if not self.settings.display_name:
             self.settings.display_name = config.device_label or default_display_name(self.device_id)
-        self.store = Store(self.paths.db_file, self.device_id)
+        self.store = Store(self.paths.db_file, self.device_id, self.identity)
         self.faults = FaultInjector()
         if self.settings.interfaces_rules < INTERFACE_RULES and not config.dev_mode:
             # первый запуск или обновились правила: шлюз по умолчанию, без виртуальных адаптеров
@@ -80,6 +91,10 @@ class Node:
         s = self.store.get_session(self.session_id) if self.session_id else None
         if not s or s.get("closed_at"):
             self.session_id = None
+        elif self.store.has_unsigned_events(self.session_id):
+            log.info("урок начат прежней версией (события без подписи) — нужно войти в урок заново")
+            self.session_id = None
+            self.settings.current_session_id = None
         self.mesh = Mesh(self)
         self.discovery = Discovery(self)
         self.gossip = Gossip(self)
@@ -90,6 +105,7 @@ class Node:
         self._blocked_notice: set[str] = set()
         self._pending_teacher_pin: str = ""     # PIN, введённый до прихода SESSION_CREATED через sync
         self._watchdog: asyncio.Task | None = None
+        self._retention_at = 0.0
         log.info("LocalClass %s, device_id=%s, data=%s", __version__, self.device_id[:16], self.paths.root)
 
     # ------------------------------------------------------------------ свойства
@@ -146,9 +162,7 @@ class Node:
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
-        deleted = self.store.apply_retention(self.limits.retention_days)
-        if deleted:
-            log.info("retention: удалено %d записей закрытых сессий", deleted)
+        self.apply_retention()
         await self.mesh.start(self.settings.listen_port)
         self.gossip.start()
         self.sync.start()
@@ -186,6 +200,26 @@ class Node:
     def save_settings(self) -> None:
         self.settings.save(self.paths.settings_file)
 
+    async def export_logs(self, dest_dir: str | Path) -> dict[str, Any]:
+        """Выгрузить журналы в zip. Только по явной команде; запись — в audit.log и в журнал событий."""
+        target, count = await asyncio.to_thread(export_logs, self.paths.logs, Path(dest_dir).expanduser(),
+                                                self.display_name, self.device_id)
+        self.eventlog.write("LOGS_EXPORTED", f"{self.display_name} выгрузил журналы ({count} файлов) в {target}",
+                            category="security", device_id=self.device_id)
+        logging.getLogger("localclass.security.audit").info("журналы выгружены в %s (%d файлов)", target, count)
+        return {"path": str(target), "files": count}
+
+    def apply_retention(self) -> None:
+        """Срок хранения (ТЗ 11.3): история закрытых уроков и файлы журналов старше retention_days."""
+        self._retention_at = time.monotonic()
+        days = self.limits.retention_days
+        deleted = self.store.apply_retention(days)
+        if deleted:
+            log.info("retention: удалено %d записей закрытых сессий", deleted)
+        logs = prune_logs(self.paths.logs, days)
+        if logs:
+            log.info("retention: удалено файлов журналов старше %d дн.: %d", days, logs)
+
     # ------------------------------------------------------------------ события
     async def emit(self, etype: str, payload: dict[str, Any]) -> Event:
         """Локальное событие: транзакция в SQLite, затем gossip всем пирам."""
@@ -199,6 +233,12 @@ class Node:
     async def apply_remote_event(self, ev: Event, src_device: str | None) -> bool:
         if ev.session_id != self.session_id:
             return False
+        bad = verify_event(ev)
+        if bad:
+            # gossip и sync приносят и чужие события: без подписи автора их мог написать кто угодно
+            seclog.warning("событие %s от имени %s отвергнуто (получено от %s): %s", ev.event_id[:8],
+                           ev.device_id[:8], (src_device or "?")[:8], bad)
+            return False
         new = self.store.insert_remote_event(ev)
         if new:
             self._on_event_applied(ev, local=False)
@@ -210,12 +250,15 @@ class Node:
         who = self._name_of(ev.device_id)
         t, p = ev.type, ev.payload
         cat = "chat"
+        # содержимое сообщений и ссылок в журнал не попадает: только кто, что и где (а для личных — и не с кем)
         if t == EventType.MESSAGE_CREATED:
-            text = f"{who} → #{p.get('channel', '?')}: {str(p.get('text', ''))[:80]}"
+            ch = str(p.get("channel", "?"))
+            text = f"{who}: личное сообщение" if ch.startswith("dm:") else f"{who} → #{ch}: сообщение"
         elif t == EventType.MESSAGE_DELETED:
             text = f"{who} удалил сообщение {str(p.get('message_id', ''))[:8]}"
         elif t == EventType.LINK_CREATED:
-            text = f"{who} поделился ссылкой {p.get('url', '')}"
+            ch = str(p.get("channel", "?"))
+            text = f"{who}: личная ссылка" if ch.startswith("dm:") else f"{who} → #{ch}: ссылка"
         elif t in (EventType.FILE_OFFERED, EventType.FILE_COMPLETED, EventType.FILE_FAILED, EventType.FILE_DELETED):
             cat = "files"
             text = f"{who}: {t.lower().replace('_', ' ')} {p.get('filename', p.get('file_id', ''))}"
@@ -253,8 +296,16 @@ class Node:
         self.mesh.learn(info)
 
     # ------------------------------------------------------------------ сессии (ТЗ 13)
-    async def create_session(self, name: str, duration_minutes: int = 120, pin: str = DEFAULT_PIN) -> dict[str, Any]:
-        """Создать урок. Создатель получает роль Teacher; PIN позволяет заявить её со второго ноутбука."""
+    async def create_session(self, name: str, duration_minutes: int = 120, pin: str = "") -> dict[str, Any]:
+        """Создать урок. Создатель получает роль Teacher; PIN позволяет заявить её со второго ноутбука.
+
+        PIN по умолчанию нет: не задан — генерируется случайный (CLI, автотесты), слабый — отказ.
+        Итоговый PIN возвращается в поле teacher_pin, чтобы его можно было показать преподавателю.
+        """
+        pin = (pin or "").strip() or generate_pin()
+        problem = pin_problem(pin)
+        if problem:
+            raise PermissionDenied(problem)
         s = new_session(name, duration_minutes * 60, self.identity.public_key_b64, pin, self.display_name)
         await self._switch_session(None)
         self.store.upsert_session_stub(s["session_id"], s["name"], s["code"], s["teacher_public_key"])
@@ -262,11 +313,11 @@ class Node:
         self.settings.current_session_id = self.session_id
         self.save_settings()
         await self.emit(EventType.SESSION_CREATED, s)
-        await self.emit(EventType.USER_JOINED, {"display_name": self.display_name, "role": "teacher"})
+        await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
         await self.emit(EventType.CHANNEL_CREATED, {"channel": "task", "title": "Задания"})
         await self._session_changed()
-        log.info("создан урок «%s», код %s, PIN задан: %s", s["name"], s["code"], bool(s["teacher_pin_hash"]))
-        return self.current_session() or s
+        log.info("создан урок «%s», код %s", s["name"], s["code"])
+        return {**(self.current_session() or s), "teacher_pin": pin}
 
     async def join_session(self, session_id: str, name: str = "", code: str = "", teacher_public_key: str = "",
                            addresses: list[tuple[str, int]] | None = None, teacher_pin: str = "") -> dict[str, Any]:
@@ -286,7 +337,7 @@ class Node:
             self.mesh.add_manual(host, port)
         self._pending_teacher_pin = (teacher_pin or "").strip()
         role = "teacher" if self._verify_pending_pin() else "student"
-        await self.emit(EventType.USER_JOINED, {"display_name": self.display_name, "role": role})
+        await self.emit(EventType.USER_JOINED, self._joined_payload(role))
         if role == "teacher":
             self._pending_teacher_pin = ""
         await self._session_changed()
@@ -341,7 +392,7 @@ class Node:
             self._pending_teacher_pin = ""
             raise PermissionDenied("неверный PIN преподавателя")
         self._pending_teacher_pin = ""
-        await self.emit(EventType.USER_JOINED, {"display_name": self.display_name, "role": "teacher"})
+        await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
         self.bus.publish("role.changed", {"role": "teacher"})
         log.info("роль Teacher подтверждена по PIN")
         return True
@@ -352,7 +403,7 @@ class Node:
             return
         if self._verify_pending_pin():
             self._pending_teacher_pin = ""
-            await self.emit(EventType.USER_JOINED, {"display_name": self.display_name, "role": "teacher"})
+            await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
             self.bus.publish("role.changed", {"role": "teacher"})
             log.info("роль Teacher подтверждена по PIN (после синхронизации урока)")
         else:
@@ -360,6 +411,10 @@ class Node:
             self.bus.publish("role.rejected", {"reason": "неверный PIN преподавателя"})
 
     # ---------- выход, завершение, автосброс
+    def _joined_payload(self, role: str) -> dict[str, Any]:
+        # enc_pk — ключ, на который другие шифруют личные сообщения этому узлу; событие подписано
+        return {"display_name": self.display_name, "role": role, "enc_pk": self.identity.enc_public_b64}
+
     async def leave_session(self) -> None:
         if self.session_id:
             try:
@@ -399,6 +454,8 @@ class Node:
         while True:
             await asyncio.sleep(3.0)
             try:
+                if time.monotonic() - self._retention_at > RETENTION_CHECK:   # приложение может неделями жить в трее
+                    self.apply_retention()
                 if not self.session_id:
                     continue
                 s = self.current_session()
@@ -495,10 +552,18 @@ class Node:
         if to:
             channel = f"dm:{':'.join(sorted([self.device_id, to]))}"
         self._require_channel_open(channel)
-        payload: dict[str, Any] = {"message_id": new_id(), "channel": channel, "text": text[:16000], "kind": kind}
-        if to:
-            payload["to"] = to
-        return await self.emit(EventType.MESSAGE_CREATED, payload)
+        mid = new_id()
+        if not to:
+            return await self.emit(EventType.MESSAGE_CREATED,
+                                   {"message_id": mid, "channel": channel, "text": text[:16000], "kind": kind})
+        # личное сообщение: шифруем для собеседника и для себя, открытым текстом оно не уходит никогда
+        peer = self.store.member(self.session_id, to)
+        if not peer or not peer.get("enc_pk"):
+            raise PermissionDenied("собеседник ещё не получил данные урока — попробуйте через несколько секунд")
+        enc = seal(text[:16000], mid, self.device_id, to,
+                   {to: peer["enc_pk"], self.device_id: self.identity.enc_public_b64})
+        return await self.emit(EventType.MESSAGE_CREATED,
+                               {"message_id": mid, "channel": channel, "kind": kind, "to": to, "enc": enc})
 
     async def delete_message(self, message_id: str) -> Event:
         row = self.store.db.execute("SELECT device_id FROM messages WHERE message_id=?", (message_id,)).fetchone()
@@ -511,6 +576,8 @@ class Node:
         if not (url.startswith("http://") or url.startswith("https://")):
             raise PermissionDenied("ссылка должна начинаться с http:// или https://")
         self._require_not_blocked()
+        if channel.startswith("dm:"):
+            raise PermissionDenied("ссылки в личных сообщениях не поддерживаются — отправьте её текстом")
         return await self.emit(EventType.LINK_CREATED, {"link_id": new_id(), "url": url[:2048], "title": title[:200], "channel": channel})
 
     async def create_channel(self, name: str, title: str = "") -> Event:

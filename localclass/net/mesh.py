@@ -1,7 +1,9 @@
 """Полносвязная mesh (ТЗ 3): TCP-соединения, HELLO/AUTH-рукопожатие с TOFU (ТЗ 4.2), heartbeat, reconnect.
 
-Один TCP-порт обслуживает и управляющий канал (первый пакет HELLO), и файловые соединения
-(первый пакет FILE_RESUME) — так в Firewall нужно открыть один порт.
+Один TCP-порт обслуживает и управляющий канал, и файловые соединения (HELLO.purpose = "file") — так в
+Firewall нужно открыть один порт. Оба проходят одно рукопожатие и дальше шифруются (docs/PROTOCOL.md, §3):
+стороны обмениваются эфемерными X25519-ключами и подписывают Ed25519 весь транскрипт (SIGMA), поэтому
+перехватить или подменить соединение без приватного ключа узла нельзя, а ключи канала живут одно соединение.
 """
 from __future__ import annotations
 
@@ -13,11 +15,14 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 from .. import __version__
 from ..core.identity import Identity, b64, fingerprint, unb64
-from .protocol import (PROTOCOL_VERSION, MsgType, ProtocolError, VersionMismatch, make_packet)
-from .protocol import decode_packet
-from .transport import FRAME_JSON, ConnectionClosed, close_writer, read_frame, read_packet, write_packet
+from .protocol import (PROTOCOL_VERSION, MsgType, ProtocolError, VersionMismatch, decode_packet, make_packet)
+from .transport import FRAME_JSON, Channel, ConnectionClosed, close_writer, read_packet, write_packet
 
 if TYPE_CHECKING:
     from ..core.node import Node
@@ -30,8 +35,33 @@ CONNECT_TIMEOUT = 4.0
 Handler = Callable[["PeerConnection", dict[str, Any]], Awaitable[None]]
 
 
+PURPOSE_CONTROL = "control"
+PURPOSE_FILE = "file"
+
+
 class HandshakeError(Exception):
     pass
+
+
+def _transcript(session_id: str, purpose: str, pk_i: str, pk_r: str, nonce_i: bytes, nonce_r: bytes,
+                eph_i: bytes, eph_r: bytes) -> bytes:
+    """Всё, о чём договорились стороны; i — инициатор, r — акцептор. Подписи покрывают его целиком."""
+    h = hashes.Hash(hashes.SHA256())
+    for part in (b"localclass-hs-v2", session_id.encode(), purpose.encode(), unb64(pk_i), unb64(pk_r),
+                 nonce_i, nonce_r, eph_i, eph_r):
+        h.update(len(part).to_bytes(4, "big") + part)
+    return h.finalize()
+
+
+def _channel_keys(eph: X25519PrivateKey, their_eph: bytes, transcript: bytes) -> tuple[bytes, bytes]:
+    """(ключ инициатор→акцептор, ключ акцептор→инициатор)."""
+    okm = HKDF(algorithm=hashes.SHA256(), length=64, salt=transcript, info=b"localclass-channel-v2").derive(
+        eph.exchange(X25519PublicKey.from_public_bytes(their_eph)))
+    return okm[:32], okm[32:]
+
+
+def _raw_pub(eph: X25519PrivateKey) -> bytes:
+    return eph.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
 class TofuConflict(HandshakeError):
@@ -63,7 +93,10 @@ class PeerConnection:
         self.mesh = mesh
         self.reader = reader
         self.writer = writer
+        self.channel = Channel(reader, writer)
         self.initiated_by_us = initiated_by_us
+        self.purpose = PURPOSE_CONTROL
+        self.their_eph = b""
         self.device_id: str = ""
         self.public_key_b64: str = ""
         self.session_id: str = ""
@@ -96,7 +129,7 @@ class PeerConnection:
             return True   # «потерян в эфире» — для отправителя выглядит как успех
         try:
             async with self._send_lock:
-                await write_packet(self.writer, packet)
+                await write_packet(self.channel, packet)
             return True
         except (ConnectionClosed, ProtocolError) as e:
             log.debug("send %s → %s: %s", packet["message_type"], self.short, e)
@@ -223,15 +256,15 @@ class Mesh:
     # ------------------------------------------------------------------ inbound
     async def _on_inbound(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
+        conn = PeerConnection(self, reader, writer, initiated_by_us=False)
         try:
-            raw = await asyncio.wait_for(read_frame(reader, self.node.limits.max_packet_size), HANDSHAKE_TIMEOUT)
-            # файловое соединение использует фреймы с байтом типа (0x00 = JSON), управляющее — чистый JSON
-            first = decode_packet(raw[1:] if raw[:1] == FRAME_JSON else raw)
+            first = await asyncio.wait_for(read_packet(conn.channel, self.node.limits.max_packet_size),
+                                           HANDSHAKE_TIMEOUT)
         except VersionMismatch as e:
             log.warning("входящее с %s: несовместимая версия протокола %s", peer, e.remote_version)
             try:
-                await write_packet(writer, make_packet(MsgType.PROTOCOL_VERSION_MISMATCH, self.node.device_id,
-                                                       {"protocol_version": PROTOCOL_VERSION}))
+                await write_packet(conn.channel, make_packet(MsgType.PROTOCOL_VERSION_MISMATCH, self.node.device_id,
+                                                             {"protocol_version": PROTOCOL_VERSION}))
             finally:
                 await close_writer(writer)
             return
@@ -240,20 +273,34 @@ class Mesh:
             await close_writer(writer)
             return
         mtype = first["message_type"]
-        if mtype == MsgType.HELLO:
-            conn = PeerConnection(self, reader, writer, initiated_by_us=False)
-            try:
-                await asyncio.wait_for(self._handshake_acceptor(conn, first), HANDSHAKE_TIMEOUT)
-            except (HandshakeError, ProtocolError, ConnectionClosed, asyncio.TimeoutError) as e:
-                log.info("рукопожатие с %s не удалось: %s", peer, e)
-                conn.close()
-                return
-            await self._established(conn)
-        elif mtype == MsgType.FILE_RESUME:
-            await self.node.transfers.serve(reader, writer, first)
-        else:
+        if mtype != MsgType.HELLO:
+            # в т.ч. FILE_RESUME без рукопожатия (v1): файлы отдаются только по зашифрованному каналу
             log.debug("входящее с %s: неожиданный первый пакет %s", peer, mtype)
             await close_writer(writer)
+            return
+        try:
+            await asyncio.wait_for(self._handshake_acceptor(conn, first), HANDSHAKE_TIMEOUT)
+        except (HandshakeError, ProtocolError, ConnectionClosed, asyncio.TimeoutError) as e:
+            log.info("рукопожатие с %s не удалось: %s", peer, e)
+            conn.close()
+            return
+        if conn.purpose == PURPOSE_FILE:
+            try:   # фреймы файлового соединения начинаются с байта типа (0x00 — JSON)
+                raw = await asyncio.wait_for(conn.channel.read_frame(self.node.limits.max_packet_size),
+                                             HANDSHAKE_TIMEOUT)
+                if raw[:1] != FRAME_JSON:
+                    raise ProtocolError("ожидали FILE_RESUME")
+                req = decode_packet(raw[1:])
+            except (ProtocolError, ConnectionClosed, asyncio.TimeoutError) as e:
+                log.debug("файловое соединение с %s: %s", conn.short, e)
+                await conn.channel.close()
+                return
+            if req["message_type"] != MsgType.FILE_RESUME:
+                await conn.channel.close()
+                return
+            await self.node.transfers.serve(conn.channel, req, conn.device_id)
+            return
+        await self._established(conn)
 
     # ------------------------------------------------------------------ outbound
     async def connect(self, host: str, port: int, expected_id: str | None = None) -> PeerConnection | None:
@@ -278,6 +325,23 @@ class Mesh:
             return conn
         finally:
             self._connecting.discard(key)
+
+    async def open_file_channel(self, host: str, port: int, expected_id: str) -> Channel:
+        """Файловое соединение к владельцу файла: то же рукопожатие, дальше — зашифрованный канал."""
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
+        except (OSError, asyncio.TimeoutError) as e:
+            raise HandshakeError(f"TCP {host}:{port}: {e or 'timeout'}") from e
+        conn = PeerConnection(self, reader, writer, initiated_by_us=True)
+        conn.purpose = PURPOSE_FILE
+        try:
+            await asyncio.wait_for(self._handshake_initiator(conn), HANDSHAKE_TIMEOUT)
+            if conn.device_id != expected_id:
+                raise HandshakeError("по адресу владельца файла ответил другой узел")
+        except (HandshakeError, ProtocolError, ConnectionClosed, asyncio.TimeoutError) as e:
+            await conn.channel.close()
+            raise HandshakeError(str(e) or "timeout") from e
+        return conn.channel
 
     async def connect_known(self, info: PeerInfo) -> bool:
         if info.device_id in self.connections or info.device_id in self._connecting:
@@ -304,8 +368,10 @@ class Mesh:
         return False
 
     # ------------------------------------------------------------------ handshake
-    def _hello_payload(self, nonce: bytes) -> dict[str, Any]:
+    def _hello_payload(self, nonce: bytes, eph: X25519PrivateKey, purpose: str) -> dict[str, Any]:
         return {
+            "purpose": purpose,
+            "eph": b64(_raw_pub(eph)),
             "device_id": self.node.device_id,
             "public_key": self.node.identity.public_key_b64,
             "session_id": self.node.session_id,
@@ -321,10 +387,14 @@ class Mesh:
             device_id = str(payload["device_id"])
             pk = unb64(str(payload["public_key"]))
             nonce = unb64(str(payload["nonce"]))
+            eph = unb64(str(payload["eph"]))
         except (KeyError, ValueError, TypeError) as e:
             raise HandshakeError(f"некорректный HELLO: {e}") from e
         if len(pk) != 32 or fingerprint(pk) != device_id:
             raise HandshakeError("device_id не соответствует публичному ключу")
+        if len(eph) != 32 or len(nonce) != 16:
+            raise HandshakeError("некорректный эфемерный ключ или nonce")
+        conn.their_eph = eph
         if device_id == self.node.device_id:
             raise HandshakeError("соединение с самим собой")
         if self.node.faults.partitioned(self.node.device_id, device_id):
@@ -367,9 +437,11 @@ class Mesh:
 
     async def _handshake_initiator(self, conn: PeerConnection) -> None:
         my_nonce = os.urandom(16)
-        await write_packet(conn.writer, make_packet(MsgType.HELLO, self.node.device_id, self._hello_payload(my_nonce)))
+        eph = X25519PrivateKey.generate()
+        await write_packet(conn.channel, make_packet(MsgType.HELLO, self.node.device_id,
+                                                     self._hello_payload(my_nonce, eph, conn.purpose)))
         try:
-            ack = await read_packet(conn.reader, self.node.limits.max_packet_size)
+            ack = await read_packet(conn.channel, self.node.limits.max_packet_size)
         except VersionMismatch as e:
             raise HandshakeError(f"PROTOCOL_VERSION_MISMATCH: удалённая версия {e.remote_version}") from e
         t = ack["message_type"]
@@ -381,36 +453,47 @@ class Mesh:
             raise HandshakeError(f"ожидали HELLO_ACK, получили {t}")
         p = ack["payload"]
         their_nonce = self._validate_hello(conn, p)
+        transcript = _transcript(self.node.session_id or "", conn.purpose, self.node.identity.public_key_b64,
+                                 conn.public_key_b64, my_nonce, their_nonce, _raw_pub(eph), conn.their_eph)
         try:
             sig = unb64(str(p.get("signature", "")))
         except ValueError as e:
             raise HandshakeError("некорректная подпись") from e
-        if not Identity.verify(unb64(conn.public_key_b64), sig, my_nonce):
+        if not Identity.verify(unb64(conn.public_key_b64), sig, b"R" + transcript):
             raise HandshakeError("подпись HELLO_ACK не прошла проверку")
-        await write_packet(conn.writer, make_packet(MsgType.AUTH, self.node.device_id,
-                                                    {"signature": b64(self.node.identity.sign(their_nonce))}))
+        await write_packet(conn.channel, make_packet(MsgType.AUTH, self.node.device_id,
+                                                     {"signature": b64(self.node.identity.sign(b"I" + transcript))}))
+        i2r, r2i = _channel_keys(eph, conn.their_eph, transcript)
+        conn.channel.secure(tx_key=i2r, rx_key=r2i)
         conn.protocol_version = int(ack["protocol_version"])
 
     async def _handshake_acceptor(self, conn: PeerConnection, hello: dict[str, Any]) -> None:
+        conn.purpose = PURPOSE_FILE if hello["payload"].get("purpose") == PURPOSE_FILE else PURPOSE_CONTROL
         try:
             their_nonce = self._validate_hello(conn, hello["payload"])
         except HandshakeError as e:
             reason = str(e)
-            await write_packet(conn.writer, make_packet(MsgType.ERROR, self.node.device_id, {"reason": reason}))
+            await write_packet(conn.channel, make_packet(MsgType.ERROR, self.node.device_id, {"reason": reason}))
             raise
         my_nonce = os.urandom(16)
-        payload = self._hello_payload(my_nonce)
-        payload["signature"] = b64(self.node.identity.sign(their_nonce))
-        await write_packet(conn.writer, make_packet(MsgType.HELLO_ACK, self.node.device_id, payload))
-        auth = await read_packet(conn.reader, self.node.limits.max_packet_size)
+        eph = X25519PrivateKey.generate()
+        transcript = _transcript(self.node.session_id or "", conn.purpose, conn.public_key_b64,
+                                 self.node.identity.public_key_b64, their_nonce, my_nonce, conn.their_eph,
+                                 _raw_pub(eph))
+        payload = self._hello_payload(my_nonce, eph, conn.purpose)
+        payload["signature"] = b64(self.node.identity.sign(b"R" + transcript))
+        await write_packet(conn.channel, make_packet(MsgType.HELLO_ACK, self.node.device_id, payload))
+        auth = await read_packet(conn.channel, self.node.limits.max_packet_size)
         if auth["message_type"] != MsgType.AUTH:
             raise HandshakeError(f"ожидали AUTH, получили {auth['message_type']}")
         try:
             sig = unb64(str(auth["payload"].get("signature", "")))
         except ValueError as e:
             raise HandshakeError("некорректная подпись") from e
-        if not Identity.verify(unb64(conn.public_key_b64), sig, my_nonce):
+        if not Identity.verify(unb64(conn.public_key_b64), sig, b"I" + transcript):
             raise HandshakeError("подпись AUTH не прошла проверку")
+        i2r, r2i = _channel_keys(eph, conn.their_eph, transcript)
+        conn.channel.secure(tx_key=r2i, rx_key=i2r)
         conn.protocol_version = int(hello["protocol_version"])
 
     # ------------------------------------------------------------------ established
@@ -471,7 +554,7 @@ class Mesh:
         try:
             while conn.alive:
                 try:
-                    packet = await read_packet(conn.reader, max_size)
+                    packet = await read_packet(conn.channel, max_size)
                 except VersionMismatch as e:
                     log.warning("%s: пакет несовместимой версии %s", conn.short, e.remote_version)
                     await conn.send(make_packet(MsgType.PROTOCOL_VERSION_MISMATCH, self.node.device_id,

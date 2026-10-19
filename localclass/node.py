@@ -85,7 +85,7 @@ async def run(args: argparse.Namespace) -> None:
         await node.connect_manual(host, int(port))
     if args.create_session:
         s = await node.create_session(args.create_session)
-        print(f"сессия создана: {s['name']} код={s['code']} id={s['session_id']}")
+        print(f"сессия создана: {s['name']} код={s['code']} PIN={s['teacher_pin']} id={s['session_id']}")
     elif args.join_session:
         await node.join_session(args.join_session)
     elif args.join_code:
@@ -166,7 +166,7 @@ async def handle(node: Node, line: str) -> bool:
         await node.connect_manual(host, int(port))
     elif cmd == "create":
         s = await node.create_session(arg or "Сессия")
-        print(f"сессия: {s['name']} код={s['code']} id={s['session_id']}")
+        print(f"сессия: {s['name']} код={s['code']} PIN={s['teacher_pin']} id={s['session_id']}")
     elif cmd == "join":
         s = await node.join_by_code(arg)
         print(f"подключились: {s}")

@@ -17,7 +17,7 @@ from .events import new_id
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # без 0/O, 1/I
 QR_VERSION = 1
-DEFAULT_PIN = "123"
+MIN_PIN_LEN = 4
 SEEN_TTL = 15.0          # сессия исчезает из списка, если broadcast не приходил столько секунд
 
 
@@ -32,8 +32,25 @@ def normalize_code(code: str) -> str:
     return f"{c[:4]}-{c[4:6]}" if len(c) >= 6 else c
 
 
+def pin_problem(pin: str) -> str | None:
+    """Почему PIN не годится, или None. PIN по умолчанию больше нет: его знал бы каждый ученик."""
+    pin = (pin or "").strip()
+    if len(pin) < MIN_PIN_LEN:
+        return f"PIN преподавателя должен быть не короче {MIN_PIN_LEN} символов"
+    if len(set(pin)) == 1:
+        return "PIN из одинаковых символов слишком простой"
+    if pin.isdigit():
+        steps = {(int(b) - int(a)) % 10 for a, b in zip(pin, pin[1:])}
+        if steps in ({1}, {9}):
+            return "PIN-последовательность вроде 1234 слишком простая"
+    return None
+
+
 def generate_pin() -> str:
-    return f"{secrets.randbelow(10000):04d}"
+    while True:
+        pin = f"{secrets.randbelow(10000):04d}"
+        if pin_problem(pin) is None:
+            return pin
 
 
 def pin_hash(session_id: str, pin: str) -> str:
@@ -50,7 +67,7 @@ def check_pin(session_id: str, pin: str, expected_hash: str) -> bool:
     return secrets.compare_digest(pin_hash(session_id, pin), expected_hash)
 
 
-def new_session(name: str, duration_sec: int, teacher_public_key: str, pin: str = DEFAULT_PIN,
+def new_session(name: str, duration_sec: int, teacher_public_key: str, pin: str,
                 teacher_name: str = "") -> dict[str, Any]:
     sid = new_id()
     return {

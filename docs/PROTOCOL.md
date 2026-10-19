@@ -1,12 +1,16 @@
-# LocalClass — спецификация протокола v1
+# LocalClass — спецификация протокола v2
 
 Документ закрывает вопросы раздела 16 ТЗ. Реализация: `localclass/net/protocol.py`, `transport.py`, `mesh.py`,
-`core/sync.py`, `core/gossip.py`, `files/transfer.py`.
+`core/sync.py`, `core/gossip.py`, `core/events.py`, `core/dmcrypto.py`, `files/transfer.py`.
+
+Отличия v2 от v1 (обоснование — `docs/SECURITY_DESIGN.md`): соединения после рукопожатия шифруются (§3),
+события подписаны автором (§4), личные сообщения зашифрованы сквозным образом (§4a), файловые соединения
+проходят то же рукопожатие (§6). Узлы v1 и v2 не соединяются.
 
 ## 1. Транспорт и фрейминг
 
 * TCP, один порт на узел (по умолчанию **45821**). Он же принимает и управляющие, и файловые соединения:
-  тип соединения определяется первым пакетом (`HELLO` → управляющее, `FILE_RESUME` → файловое).
+  оба начинаются с `HELLO`, тип задаёт `HELLO.purpose` (`control` или `file`).
 * Фрейм: `uint32 big-endian length` + `payload`. Строковые разделители не используются.
 * Управляющее соединение: payload = JSON (UTF-8). Максимум **1 МиБ** на пакет (`limits.max_packet_size`).
 * Файловое соединение: первый байт payload — тип фрейма: `0x00` JSON-пакет, `0x01` бинарный чанк
@@ -16,20 +20,31 @@
 ## 2. Пакет
 
 ```json
-{"protocol_version": 1, "message_type": "EVENT", "request_id": "hex", "sender_id": "device_id", "payload": {}}
+{"protocol_version": 2, "message_type": "EVENT", "request_id": "hex", "sender_id": "device_id", "payload": {}}
 ```
 
-Совместимость: узел принимает `protocol_version` от 1 до 2 (`MIN_COMPATIBLE..MAX_COMPATIBLE`).
+Совместимость: узел принимает `protocol_version` от 2 до 3 (`MIN_COMPATIBLE..MAX_COMPATIBLE`).
 Неизвестный `message_type` и неизвестные поля игнорируются. Версия вне диапазона →
 ответ `PROTOCOL_VERSION_MISMATCH {protocol_version}` и закрытие соединения; в UI — «Версия LocalClass устарела».
 
-## 3. Рукопожатие (HELLO / HELLO_ACK / AUTH)
+## 3. Рукопожатие (HELLO / HELLO_ACK / AUTH) и шифрование канала
 
 | Шаг | Отправитель | Пакет | payload |
 |---|---|---|---|
-| 1 | инициатор | `HELLO` | `device_id, public_key(b64), session_id, port, addresses[], nonce(b64,16 байт), display_name, app_version` |
-| 2 | акцептор | `HELLO_ACK` | то же + `signature = Ed25519(nonce инициатора)` |
-| 3 | инициатор | `AUTH` | `signature = Ed25519(nonce акцептора)` |
+| 1 | инициатор | `HELLO` | `purpose, device_id, public_key(b64), session_id, port, addresses[], nonce(b64,16 байт), eph(b64, X25519), display_name, app_version` |
+| 2 | акцептор | `HELLO_ACK` | то же + `signature = Ed25519("R" ‖ T)` |
+| 3 | инициатор | `AUTH` | `signature = Ed25519("I" ‖ T)` |
+
+`T` — транскрипт: SHA-256 от полей с префиксом длины (uint32 BE) в порядке
+`"localclass-hs-v2", session_id, purpose, pk_i, pk_r, nonce_i, nonce_r, eph_i, eph_r` (i — инициатор,
+r — акцептор). Подписи покрывают весь транскрипт, поэтому эфемерные ключи привязаны к Ed25519-идентичности
+(схема SIGMA): без приватного ключа узла встать посередине нельзя.
+
+Ключи канала: `HKDF-SHA256(X25519(eph_i, eph_r), salt=T, info="localclass-channel-v2", 64 байта)` —
+первые 32 байта для направления i→r, вторые — r→i. После `AUTH` каждый фрейм — `ChaCha20-Poly1305(key,
+nonce = 4 нулевых байта ‖ uint64 BE счётчик фреймов направления)`; длина фрейма остаётся открытой и
+считает тег (16 байт). Ошибка тега (подмена, повтор, перестановка, потеря) — соединение закрывается.
+Эфемерные ключи живут одно соединение (forward secrecy для трафика).
 
 Проверки на обеих сторонах: `device_id == SHA-256(public_key)`, подпись верна, `session_id` совпадает
 (иначе `ERROR {reason: "SESSION_MISMATCH"}`), TOFU — отпечаток совпадает с сохранённым
@@ -49,8 +64,41 @@ Heartbeat: `PING` каждые 5 с, ответ `PONG` с тем же `request_i
 `EVENT {event: {...}}` — одно событие (структура ТЗ 8.1, `session_id` обязателен). Получатель:
 1. размер ≤ 256 КБ, иначе отброс; 2. token bucket по `device_id` автора (100/с, burst 200) — превышение → отброс,
 стабильное превышение по одному соединению → пир отключается на 30 с; 3. ограниченная очередь (2000) — переполнение → отброс + лог;
-4. `event_id` уже есть → игнор; 5. новое → транзакция (lamport = max+1, INSERT, проекции, вектор) → переслать всем, кроме источника.
+4. подпись автора (§4.1) не сходится → отброс и запись в журнал безопасности; 5. `event_id` уже есть → игнор;
+6. новое → транзакция (lamport = max+1, INSERT, проекции, вектор) → переслать всем, кроме источника.
 `EVENT_ACK` зарезервирован (не требуется: доставку гарантирует anti-entropy).
+
+### 4.1. Подпись события
+
+Событие несёт `pk` (публичный ключ автора, b64) и `sig = Ed25519("localclass-event-v1\0" ‖ C)`, где `C` —
+канонический JSON (`sort_keys`, без пробелов, UTF-8) от `version, event_id, device_id, device_seq, lamport,
+timestamp, type, session_id, payload`. Из `payload` исключаются поля-содержимое (`MESSAGE_CREATED`: `text`,
+`enc`; `LINK_CREATED`: `url`, `title`) и флаг `redacted`; вместо них подписывается
+`payload.content_hash = SHA-256(канонический JSON полей-содержимого)`.
+
+Так удаление может затереть содержимое в журнале (поля становятся пустыми, `redacted: true`), а подпись
+остаётся проверяемой. Проверка: `SHA-256(pk) == device_id`, подпись верна и, если нет `redacted`,
+`content_hash` совпадает. Применяется ко всем событиям — из gossip и из sync.
+
+### 4a. Личные сообщения
+
+`MESSAGE_CREATED` с `channel = "dm:<id1>:<id2>"` (id по возрастанию) не содержит `text`. Вместо него:
+
+```json
+{"message_id": "...", "channel": "dm:…", "kind": "message", "to": "<получатель>",
+ "enc": {"alg": "x25519-hkdf-sha256-chacha20poly1305-v1", "eph": "b64", "nonce": "b64",
+         "keys": {"<получатель>": "b64", "<отправитель>": "b64"}, "ct": "b64"}}
+```
+
+* `ct = ChaCha20-Poly1305(ck, nonce, {"text": …})` со случайным ключом сообщения `ck`.
+* Для каждого участника: `kek = HKDF-SHA256(X25519(eph, enc_pk участника), info="localclass-dm-kek-v1" ‖ eph ‖ enc_pk)`,
+  `keys[id] = ChaCha20-Poly1305(kek, 12 нулевых байт, ck)`.
+* AAD обоих шифрований: `"localclass-dm-v1|" ‖ message_id ‖ "|" ‖ отправитель ‖ "|" ‖ получатель`.
+* `enc_pk` — X25519-ключ участника из его подписанного `USER_JOINED.payload.enc_pk`. Нет ключа получателя —
+  сообщение не отправляется.
+
+Событие расходится как обычно (вектор синхронизации должен оставаться непрерывным, а офлайн-адресат —
+получать сообщение от любого соседа), но в ленту попадает только у двух участников.
 
 ## 5. Синхронизация
 
@@ -68,7 +116,9 @@ Vector clock = `{device_id: непрерывный префикс device_seq}` �
 
 ## 6. Файлы (отдельное TCP-соединение, модель pull)
 
-Получатель инициирует соединение к владельцу файла (адрес = адрес живого управляющего соединения + его порт).
+Получатель инициирует соединение к владельцу файла (адрес = адрес живого управляющего соединения + его порт),
+проходит рукопожатие §3 с `purpose = "file"` и дальше работает по зашифрованному каналу. Владелец знает,
+кому отдаёт файл, по ключу из рукопожатия. `FILE_RESUME` без рукопожатия отклоняется.
 
 | Пакет | Направление | payload |
 |---|---|---|
@@ -90,7 +140,7 @@ Vector clock = `{device_id: непрерывный префикс device_seq}` �
 ## 7. Discovery-пакет (UDP broadcast, порт 45820) и mDNS
 
 ```json
-{"protocol_version": 1, "device_id": "...", "public_key": "...", "session_id": "...", "session_code": "K7F2-X9",
+{"protocol_version": 2, "device_id": "...", "public_key": "...", "session_id": "...", "session_code": "K7F2-X9",
  "session_name": "...", "session_teacher": "Мария Иванова", "session_members": 7,
  "display_name": "...", "port": 45821, "addresses": ["192.168.1.25"]}
 ```

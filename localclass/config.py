@@ -91,6 +91,8 @@ class Settings:
     download_dir: str = ""              # пусто → storage/files внутри данных приложения
     theme: str = "light"                # light | dark
     interfaces_rules: int = 0           # версия правил, по которым уже выполнен авто-выбор интерфейсов
+    eventlog_scrubbed: int = 0          # 1: из старых журналов событий вычищены тексты сообщений
+    privacy_notice_seen: int = 0        # версия экрана «Что хранится на этом компьютере», которую уже показали
     limits: Limits = field(default_factory=Limits)
 
     @classmethod

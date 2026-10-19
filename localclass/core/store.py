@@ -15,7 +15,9 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from .events import Event, EventType, new_id
+from .dmcrypto import open_sealed
+from .events import Event, EventType, new_id, sign_event
+from .identity import Identity
 from .session import SEEN_TTL
 
 log = logging.getLogger("localclass.core.store")
@@ -24,6 +26,7 @@ SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
+PRAGMA secure_delete=ON;
 
 CREATE TABLE IF NOT EXISTS counters (
     device_id  TEXT NOT NULL,
@@ -45,6 +48,8 @@ CREATE TABLE IF NOT EXISTS events (
     payload     TEXT NOT NULL,
     session_id  TEXT NOT NULL,
     received_at REAL NOT NULL,
+    pk          TEXT NOT NULL DEFAULT '',
+    sig         TEXT NOT NULL DEFAULT '',
     UNIQUE (device_id, device_seq, session_id)
 );
 CREATE INDEX IF NOT EXISTS ix_events_order ON events (session_id, lamport, device_id, event_id);
@@ -105,6 +110,7 @@ CREATE TABLE IF NOT EXISTS members (
     blocked      INTEGER NOT NULL DEFAULT 0,
     left         INTEGER NOT NULL DEFAULT 0,
     lamport      INTEGER NOT NULL DEFAULT 0,
+    enc_pk       TEXT NOT NULL DEFAULT '',         -- X25519-ключ для личных сообщений (из USER_JOINED)
     PRIMARY KEY (session_id, device_id)
 );
 CREATE TABLE IF NOT EXISTS shared_files (
@@ -219,8 +225,10 @@ class Bitmap:
 
 
 class Store:
-    def __init__(self, db_file: Path, device_id: str):
+    def __init__(self, db_file: Path, device_id: str, identity: Identity | None = None):
+        """identity — подписывать свои события и расшифровывать личные сообщения (без него — юнит-тесты)."""
         self.device_id = device_id
+        self.identity = identity
         self.path = db_file
         db_file.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -238,12 +246,38 @@ class Store:
             ("seen_sessions", "teacher_name", "TEXT NOT NULL DEFAULT ''"),
             ("seen_sessions", "members", "INTEGER NOT NULL DEFAULT 0"),
             ("seen_sessions", "closed", "INTEGER NOT NULL DEFAULT 0"),
+            ("events", "pk", "TEXT NOT NULL DEFAULT ''"),
+            ("events", "sig", "TEXT NOT NULL DEFAULT ''"),
+            ("members", "enc_pk", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, column, decl in added:
             cols = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
                 log.info("миграция базы: %s.%s добавлена", table, column)
+        # до 1.4.0 удаление оставляло текст в базе — затираем его в уже удалённых сообщениях и ссылках
+        stale = [("message", EventType.MESSAGE_CREATED, "message_id", ("text",), r[0], r[1]) for r in self.db.execute(
+            "SELECT session_id, message_id FROM messages WHERE deleted=1 AND text<>''")]
+        stale += [("link", EventType.LINK_CREATED, "link_id", ("url", "title"), r[0], r[1]) for r in self.db.execute(
+            "SELECT session_id, link_id FROM links WHERE deleted=1 AND (url<>'' OR title<>'')")]
+        # до 1.4.0 личные сообщения шли открытым текстом на все узлы — чужие стираем
+        others_dm = ("json_extract(payload, '$.channel') LIKE 'dm:%'"
+                     " AND instr(json_extract(payload, '$.channel'), ?) = 0")
+        n = self.db.execute(f"UPDATE events SET payload=json_set(payload, '$.text', '', '$.redacted', json('true'))"
+                            f" WHERE type=? AND {others_dm} AND json_extract(payload, '$.text')<>''",
+                            (EventType.MESSAGE_CREATED, self.device_id)).rowcount
+        n += self.db.execute("DELETE FROM messages WHERE channel LIKE 'dm:%' AND instr(channel, ?) = 0",
+                             (self.device_id,)).rowcount
+        if n:
+            log.info("миграция базы: стёрта чужая личная переписка (%d записей)", n)
+        if stale:
+            self.db.execute("BEGIN")
+            self.db.execute("UPDATE messages SET text='' WHERE deleted=1")
+            self.db.execute("UPDATE links SET url='', title='' WHERE deleted=1")
+            for _, etype, id_field, flds, sid, oid in stale:
+                self._redact(sid, etype, id_field, oid, flds)
+            self.db.execute("COMMIT")
+            log.info("миграция базы: затёрто содержимое %d удалённых сообщений и ссылок", len(stale))
 
     def close(self) -> None:
         with self._lock:
@@ -254,7 +288,7 @@ class Store:
         return Event(
             event_id=r["event_id"], device_id=r["device_id"], device_seq=r["device_seq"],
             lamport=r["lamport"], timestamp=r["timestamp"], type=r["type"],
-            payload=json.loads(r["payload"]), session_id=r["session_id"],
+            payload=json.loads(r["payload"]), session_id=r["session_id"], pk=r["pk"], sig=r["sig"],
         )
 
     def lamport(self) -> int:
@@ -284,6 +318,8 @@ class Store:
                                       (self.device_id, session_id)).fetchone()[0]
                 ev = Event(event_id=new_id(), device_id=self.device_id, device_seq=seq, lamport=lamport,
                            timestamp=time.time(), type=etype, payload=payload, session_id=session_id)
+                if self.identity:
+                    sign_event(ev, self.identity)
                 self._insert(ev)
                 self._apply(ev)
                 self._advance_vector(ev)
@@ -323,10 +359,10 @@ class Store:
 
     def _insert(self, ev: Event) -> None:
         self.db.execute(
-            "INSERT INTO events (event_id, device_id, device_seq, lamport, timestamp, type, payload, session_id, received_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO events (event_id, device_id, device_seq, lamport, timestamp, type, payload, session_id,"
+            " received_at, pk, sig) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (ev.event_id, ev.device_id, ev.device_seq, ev.lamport, ev.timestamp, ev.type,
-             json.dumps(ev.payload, ensure_ascii=False, allow_nan=False), ev.session_id, time.time()))
+             json.dumps(ev.payload, ensure_ascii=False, allow_nan=False), ev.session_id, time.time(), ev.pk, ev.sig))
 
     def _advance_vector(self, ev: Event) -> None:
         r = self.db.execute("SELECT seq FROM vectors WHERE session_id=? AND device_id=?",
@@ -378,6 +414,12 @@ class Store:
                 out.extend(self._row_event(r) for r in rows)
             return out, False
 
+    def has_unsigned_events(self, session_id: str) -> bool:
+        """Урок начат версией без подписей: продолжать его нельзя — другие узлы такие события отвергнут."""
+        with self._lock:
+            return bool(self.db.execute("SELECT 1 FROM events WHERE session_id=? AND sig='' LIMIT 1",
+                                        (session_id,)).fetchone())
+
     def get_event(self, event_id: str) -> Event | None:
         with self._lock:
             r = self.db.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
@@ -411,6 +453,19 @@ class Store:
             "INSERT OR IGNORE INTO tombstones (object_id, object_type, session_id, deleted_by, lamport) VALUES (?,?,?,?,?)",
             (object_id, object_type, ev.session_id, ev.device_id, ev.lamport))
 
+    def _redact(self, session_id: str, etype: str, id_field: str, object_id: str, fields: tuple[str, ...]) -> None:
+        """Удалённое содержимое затирается и в журнале событий: иначе текст остался бы в базе и уходил по sync.
+
+        Событие остаётся (вектор синхронизации — непрерывный префикс device_seq), пустеют только поля.
+        """
+        path_args = []
+        for f in fields:
+            path_args += [f"$.{f}", ""]
+        self.db.execute(   # redacted: подпись покрывает содержимое через content_hash — сверять его уже не с чем
+            f"UPDATE events SET payload=json_set(payload, {', '.join('?' * len(path_args))}, '$.redacted', json('true'))"
+            f" WHERE session_id=? AND type=? AND (json_extract(payload, '$.{id_field}')=? OR event_id=?)",
+            (*path_args, session_id, etype, object_id, object_id))
+
     def _apply(self, ev: Event) -> None:
         """Применение события независимо от порядка поступления (ТЗ 10.2). Неизвестный тип игнорируется."""
         p = ev.payload
@@ -419,28 +474,46 @@ class Store:
         try:
             if t == EventType.MESSAGE_CREATED:
                 mid = str(p.get("message_id") or ev.event_id)
+                channel = str(p.get("channel", "general"))
+                text = str(p.get("text", ""))
                 deleted = 1 if self._tombstoned(sid, "message", mid) else 0
+                if channel.startswith("dm:"):
+                    if self.device_id not in channel.split(":")[1:]:
+                        # чужая личка: в ленту не попадает; открытый текст (старый клиент) не храним
+                        if text:
+                            self._redact(sid, t, "message_id", mid, ("text",))
+                        return
+                    if "enc" in p and not deleted:
+                        opened = open_sealed(p["enc"], mid, ev.device_id, str(p.get("to", "")), self.device_id,
+                                             self.identity.enc_key) if self.identity else None
+                        text = opened if opened is not None else "🔒 не удалось расшифровать сообщение"
                 self.db.execute(
                     "INSERT OR IGNORE INTO messages (message_id, session_id, channel, device_id, text, kind, to_device,"
                     " lamport, timestamp, event_id, deleted) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (mid, sid, str(p.get("channel", "general")), ev.device_id, str(p.get("text", "")),
+                    (mid, sid, channel, ev.device_id, "" if deleted else text,
                      str(p.get("kind", "message")), p.get("to"), ev.lamport, ev.timestamp, ev.event_id, deleted))
+                if deleted:   # удаление пришло раньше самого сообщения
+                    self._redact(sid, t, "message_id", mid, ("text", "enc"))
             elif t == EventType.MESSAGE_DELETED:
                 mid = str(p.get("message_id", ""))
                 self._tombstone(ev, "message", mid)
-                self.db.execute("UPDATE messages SET deleted=1 WHERE message_id=?", (mid,))
+                self.db.execute("UPDATE messages SET deleted=1, text='' WHERE message_id=?", (mid,))
+                self._redact(sid, EventType.MESSAGE_CREATED, "message_id", mid, ("text", "enc"))
             elif t == EventType.LINK_CREATED:
                 lid = str(p.get("link_id") or ev.event_id)
                 deleted = 1 if self._tombstoned(sid, "link", lid) else 0
                 self.db.execute(
                     "INSERT OR IGNORE INTO links (link_id, session_id, channel, device_id, url, title, lamport, timestamp, deleted)"
                     " VALUES (?,?,?,?,?,?,?,?,?)",
-                    (lid, sid, str(p.get("channel", "general")), ev.device_id, str(p.get("url", "")),
-                     str(p.get("title", "")), ev.lamport, ev.timestamp, deleted))
+                    (lid, sid, str(p.get("channel", "general")), ev.device_id, "" if deleted else str(p.get("url", "")),
+                     "" if deleted else str(p.get("title", "")), ev.lamport, ev.timestamp, deleted))
+                if deleted:
+                    self._redact(sid, t, "link_id", lid, ("url", "title"))
             elif t == EventType.LINK_DELETED:
                 lid = str(p.get("link_id", ""))
                 self._tombstone(ev, "link", lid)
-                self.db.execute("UPDATE links SET deleted=1 WHERE link_id=?", (lid,))
+                self.db.execute("UPDATE links SET deleted=1, url='', title='' WHERE link_id=?", (lid,))
+                self._redact(sid, EventType.LINK_CREATED, "link_id", lid, ("url", "title"))
             elif t == EventType.FILE_OFFERED:
                 fid = str(p.get("file_id") or ev.event_id)
                 deleted = 1 if self._tombstoned(sid, "file", fid) else 0
@@ -456,11 +529,14 @@ class Store:
                 self.db.execute("UPDATE shared_files SET deleted=1 WHERE file_id=?", (fid,))
             elif t == EventType.USER_JOINED:
                 self.db.execute(
-                    "INSERT INTO members (session_id, device_id, display_name, role, lamport) VALUES (?,?,?,?,?) "
+                    "INSERT INTO members (session_id, device_id, display_name, role, lamport, enc_pk) VALUES (?,?,?,?,?,?) "
                     "ON CONFLICT(session_id, device_id) DO UPDATE SET display_name=excluded.display_name,"
                     " role=CASE WHEN excluded.lamport>=members.lamport THEN excluded.role ELSE members.role END,"
+                    " enc_pk=CASE WHEN excluded.enc_pk<>'' AND excluded.lamport>=members.lamport"
+                    "   THEN excluded.enc_pk ELSE members.enc_pk END,"
                     " left=0, lamport=MAX(members.lamport, excluded.lamport)",
-                    (sid, ev.device_id, str(p.get("display_name", ""))[:64], str(p.get("role", "student")), ev.lamport))
+                    (sid, ev.device_id, str(p.get("display_name", ""))[:64], str(p.get("role", "student")), ev.lamport,
+                     str(p.get("enc_pk", ""))[:64]))
             elif t == EventType.USER_LEFT:
                 self.db.execute(
                     "INSERT INTO members (session_id, device_id, left, lamport) VALUES (?,?,1,?) "
@@ -532,8 +608,10 @@ class Store:
     def search_messages(self, session_id: str, text: str, limit: int = 200) -> list[dict]:
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM messages WHERE session_id=? AND deleted=0 AND text LIKE ? ORDER BY lamport DESC LIMIT ?",
-                (session_id, f"%{text}%", limit)).fetchall()
+                "SELECT * FROM messages WHERE session_id=? AND deleted=0 AND text LIKE ?"
+                " AND (channel NOT LIKE 'dm:%' OR instr(channel, ?) > 0)"   # чужая личная переписка не ищется
+                " ORDER BY lamport DESC LIMIT ?",
+                (session_id, f"%{text}%", self.device_id, limit)).fetchall()
             return [dict(r) for r in rows]
 
     def links(self, session_id: str, limit: int = 500) -> list[dict]:
@@ -541,8 +619,9 @@ class Store:
             rows = self.db.execute(
                 "SELECT l.*, COALESCE(mb.display_name,'') AS display_name FROM links l"
                 " LEFT JOIN members mb ON mb.session_id=l.session_id AND mb.device_id=l.device_id"
-                " WHERE l.session_id=? AND l.deleted=0 ORDER BY l.lamport DESC, l.device_id DESC LIMIT ?",
-                (session_id, limit)).fetchall()
+                " WHERE l.session_id=? AND l.deleted=0 AND (l.channel NOT LIKE 'dm:%' OR instr(l.channel, ?) > 0)"
+                " ORDER BY l.lamport DESC, l.device_id DESC LIMIT ?",
+                (session_id, self.device_id, limit)).fetchall()
             return [dict(r) for r in rows]
 
     def channels(self, session_id: str, include_closed: bool = False) -> list[dict]:

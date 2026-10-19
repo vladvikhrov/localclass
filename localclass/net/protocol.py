@@ -6,10 +6,12 @@ import math
 import uuid
 from typing import Any
 
-PROTOCOL_VERSION = 1
+# v2: события подписаны автором, личные сообщения зашифрованы, соединения шифруются (docs/SECURITY_DESIGN.md).
+# Узлы v1 не умеют ни того, ни другого — с ними не соединяемся.
+PROTOCOL_VERSION = 2
 # Совместимость (ТЗ 7.3): принимаем соседние версии, неизвестные типы/поля игнорируем.
-MIN_COMPATIBLE = 1
-MAX_COMPATIBLE = 2
+MIN_COMPATIBLE = 2
+MAX_COMPATIBLE = 3
 
 
 class MsgType:

@@ -4,13 +4,13 @@ import time
 import pytest
 
 from localclass.core.node import PermissionDenied
-from localclass.core.session import DEFAULT_PIN, check_pin, pin_hash
+from localclass.core.session import check_pin, generate_pin, pin_hash, pin_problem
 
 
 async def test_close_session_resets_all_nodes(cluster):
     """Преподаватель завершает урок → SESSION_CLOSED по mesh → все узлы на экране входа."""
     c = await cluster(["A", "B", "C"])
-    await c.nodes["A"].create_session("Урок", 60, "1234")
+    await c.nodes["A"].create_session("Урок", 60, "4826")
     c.session_id = c.nodes["A"].session_id
     await c.join_all()
     await c.connect_all()
@@ -91,9 +91,9 @@ async def test_student_joins_without_pin_teacher_claims_with_pin(cluster):
 async def test_pin_entered_before_session_data_arrives(cluster):
     """PIN введён при входе, когда SESSION_CREATED ещё не пришёл — роль присваивается после sync."""
     c = await cluster(["A", "T"])
-    s = await c.nodes["A"].create_session("Урок", 60, "7777")
+    s = await c.nodes["A"].create_session("Урок", 60, "5937")
     t = c.nodes["T"]
-    await t.join_session(s["session_id"], s["name"], s["code"], teacher_pin="7777")
+    await t.join_session(s["session_id"], s["name"], s["code"], teacher_pin="5937")
     assert not t.is_teacher and not t.pin_is_known()   # данных урока пока нет
     await c.connect("T", "A")
     await c.wait_connected("A", "T")
@@ -106,7 +106,31 @@ async def test_pin_hash_is_session_scoped():
     assert check_pin("s1", "123", pin_hash("s1", "123"))
     assert not check_pin("s1", "123", "")
     assert pin_hash("s1", "") == ""
-    assert DEFAULT_PIN == "123"
+
+
+@pytest.mark.parametrize("pin", ["", "123", "0000", "1111", "1234", "4321", "7890", "aaaa"])
+async def test_weak_pins_rejected(pin):
+    assert pin_problem(pin)
+
+
+async def test_generated_pin_is_strong():
+    for _ in range(200):
+        assert pin_problem(generate_pin()) is None
+
+
+async def test_no_default_pin(cluster):
+    """PIN по умолчанию нет: без PIN урок получает случайный, слабый PIN — отказ."""
+    c = await cluster(["A"])
+    a = c.nodes["A"]
+    with pytest.raises(PermissionDenied):
+        await a.create_session("Урок", 60, "123")
+    assert a.session_id is None
+    s1 = await a.create_session("Урок", 60)
+    assert pin_problem(s1["teacher_pin"]) is None
+    assert check_pin(s1["session_id"], s1["teacher_pin"], s1["teacher_pin_hash"])
+    assert not check_pin(s1["session_id"], "123", s1["teacher_pin_hash"])
+    s2 = await a.create_session("Урок", 60, " 4242 ")
+    assert s2["teacher_pin"] == "4242"
 
 
 async def test_new_session_has_general_and_task_channels(cluster):
