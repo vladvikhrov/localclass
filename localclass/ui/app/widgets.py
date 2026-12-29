@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import html
 import os
 from typing import Callable
 
@@ -279,7 +280,8 @@ class LinkCard(QFrame):
     """Карточка ссылки: заголовок открывается в системном браузере в один клик."""
 
     def __init__(self, url: str, title: str, author: str, parent: QWidget | None = None,
-                 color: str = "#0969da"):
+                 color: str = "#0969da", quick_action: Callable[[], None] | None = None,
+                 removed: bool = False):
         super().__init__(parent)
         self.url = url
         self.setObjectName("clickableCard")
@@ -289,19 +291,25 @@ class LinkCard(QFrame):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
         text = title or url
-        link = QLabel(f'<a href="{url}" style="text-decoration:none;color:{color}">{text}</a>')
+        link = QLabel(f'<a href="{html.escape(url)}" style="text-decoration:none;color:{color}">{html.escape(text)}</a>')
         link.setOpenExternalLinks(True)
         link.setWordWrap(True)
+        link.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         link.setToolTip(url)
         link.setCursor(Qt.PointingHandCursor)
         lay.addWidget(link)
         lay.addWidget(label(f"от {author}", "muted", wrap=True))
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(button("Открыть", "primaryButton", self.open))
-        row.addWidget(button("Копировать", "", self.copy))
+        row.addWidget(button("Открыть", "linkAction", self.open))
+        row.addWidget(button("Копировать", "linkAction", self.copy))
         row.addStretch()
         lay.addLayout(row)
+        if quick_action:
+            text = "Вернуть для класса" if removed else "Убрать для класса"
+            self.quick_btn = button(text, "linkAction", quick_action,
+                                    "Изменить быстрый доступ у всего класса. Сообщения останутся в чате.")
+            lay.addWidget(self.quick_btn)
 
     def open(self) -> None:
         QDesktopServices.openUrl(QUrl(self.url))

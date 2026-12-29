@@ -119,3 +119,88 @@ async def test_outgoing_limit_queue(cluster, tmp_path):
     await c.wait_until(all_done, 90)
     for lb in "BCD":
         assert (c.nodes[lb].paths.files / "big.bin").read_bytes() == src.read_bytes()
+
+
+async def _three_peers(cluster):
+    c = await cluster(["A", "B", "C"])
+    await c.create_session("A")
+    await c.join_all()
+    await c.connect_all()
+    for x, y in (("A", "B"), ("A", "C"), ("B", "C")):
+        await c.wait_connected(x, y)
+    await c.wait_consistent()
+    return c, c.nodes["A"], c.nodes["B"], c.nodes["C"]
+
+
+async def test_public_file_survives_owner_exit(cluster, tmp_path):
+    c, a, b, student = await _three_peers(cluster)
+    src = tmp_path / "карта.zip"
+    src.write_bytes(os.urandom(2_100_000))
+    fid = await a.transfers.share_file(src)
+    await c.wait_until(lambda: b.store.shared_file(fid))
+    await b.transfers.download(fid)
+    await c.wait_until(lambda: b.device_id in student.store.file_sources(c.session_id, fid))
+    await c.stop("A")
+    await c.wait_until(lambda: not student.mesh.get(a.device_id))
+    tid = await student.transfers.download(fid)
+    await c.wait_until(lambda: student.store.get_transfer(tid)["status"] == "done")
+    assert student.store.get_transfer(tid)["peer_id"] == b.device_id
+    assert (student.paths.files / src.name).read_bytes() == src.read_bytes()
+
+
+async def test_private_attachment_only_for_recipient(cluster, tmp_path):
+    from localclass.files.transfer import _read, _send_json
+    from localclass.net.protocol import MsgType, decode_packet, make_packet
+
+    c, a, b, other = await _three_peers(cluster)
+    src = tmp_path / "личная-работа.bin"
+    src.write_bytes(os.urandom(350_000))
+    fid = await b.transfers.send_file_to(a.device_id, src)
+    await c.wait_until(lambda: (a.paths.files / src.name).exists())
+    await c.wait_consistent()
+    assert (a.paths.files / src.name).read_bytes() == src.read_bytes()
+    assert not other.store.shared_file(fid)
+    for n in (a, b, other):
+        assert not any(fid in str(e.payload) or src.name in str(e.payload) for e in n.store.events(c.session_id))
+    for n in (a, b):
+        addr = other.mesh.best_address(n.device_id)
+        ch = await other.mesh.open_file_channel(*addr, n.device_id)
+        try:
+            await _send_json(ch, make_packet(MsgType.FILE_RESUME, other.device_id,
+                                             {"file_id": fid, "session_id": c.session_id}))
+            _, body = await _read(ch, 65536)
+            assert decode_packet(body)["message_type"] == MsgType.FILE_REJECT
+        finally:
+            await ch.close()
+
+
+async def test_paused_file_resumes_from_new_copy(cluster, tmp_path):
+    c, a, b, student = await _three_peers(cluster)
+    src = tmp_path / "сцена.bin"
+    src.write_bytes(os.urandom(120_000))
+    fid = await a.transfers.share_file(src)
+    await c.wait_consistent()
+    c.partition("A", "C")
+    await c.wait_until(lambda: not student.mesh.get(a.device_id))
+    tid = await student.transfers.download(fid)
+    await c.wait_until(lambda: student.store.get_transfer(tid)["status"] == "paused")
+    await b.transfers.download(fid)
+    await c.wait_until(lambda: student.store.get_transfer(tid)["status"] == "done")
+    assert (student.paths.files / src.name).read_bytes() == src.read_bytes()
+    assert len(list(student.paths.files.iterdir())) == 1
+    assert not list(student.paths.incoming.iterdir())
+
+
+async def test_legacy_client_never_falls_back_to_public(cluster, tmp_path):
+    import pytest
+    from localclass.files.transfer import TransferError
+
+    c, a, b, student = await _three_peers(cluster)
+    src = tmp_path / "личное.txt"
+    src.write_text("тест")
+    a.mesh.get(b.device_id).private_files = False
+    with pytest.raises(TransferError, match="Обновите"):
+        await a.transfers.send_file_to(b.device_id, src)
+    await c.wait_consistent()
+    for n in (a, b, student):
+        assert not n.store.shared_files(c.session_id)

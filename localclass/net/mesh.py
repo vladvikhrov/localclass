@@ -95,6 +95,7 @@ class PeerConnection:
         self.writer = writer
         self.channel = Channel(reader, writer)
         self.initiated_by_us = initiated_by_us
+        self.private_files = False
         self.purpose = PURPOSE_CONTROL
         self.their_eph = b""
         self.device_id: str = ""
@@ -371,6 +372,7 @@ class Mesh:
     def _hello_payload(self, nonce: bytes, eph: X25519PrivateKey, purpose: str) -> dict[str, Any]:
         return {
             "purpose": purpose,
+            "private_files": True,
             "eph": b64(_raw_pub(eph)),
             "device_id": self.node.device_id,
             "public_key": self.node.identity.public_key_b64,
@@ -394,6 +396,7 @@ class Mesh:
             raise HandshakeError("device_id не соответствует публичному ключу")
         if len(eph) != 32 or len(nonce) != 16:
             raise HandshakeError("некорректный эфемерный ключ или nonce")
+        conn.private_files = payload.get("private_files") is True
         conn.their_eph = eph
         if device_id == self.node.device_id:
             raise HandshakeError("соединение с самим собой")

@@ -13,7 +13,11 @@ os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 def main(argv: list[str] | None = None) -> int:
     from .node import build_parser, make_node
     args = build_parser().parse_args(argv)
-    node = make_node(args)
+    import hashlib
+    from pathlib import Path
+    from .config import default_data_dir
+    from PySide6.QtCore import QLockFile
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -30,6 +34,24 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationDisplayName("LocalClass")
     app.setQuitOnLastWindowClosed(True)
     app.setStyle("Fusion")
+    # Claim the profile before opening SQLite, including when restoring a hidden window.
+    root = Path(args.data or default_data_dir()).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    name = "localclass-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+    lock = QLockFile(str(root / "window.lock"))
+    if not lock.tryLock(0):
+        client = QLocalSocket()
+        client.connectToServer(name)
+        if client.waitForConnected(1000):
+            client.disconnectFromServer()
+            return 0
+        QMessageBox.warning(None, "LocalClass", "Профиль занят. Откройте LocalClass через системную панель.")
+        return 1
+    server = QLocalServer(app)
+    server.setSocketOptions(QLocalServer.UserAccessOption)
+    QLocalServer.removeServer(name)
+    server.listen(name)
+    node = make_node(args)
     set_icon_dir(node.paths.root / "icons")    # иконки стрелок рисуются рядом с данными узла
     app.setStyleSheet(qss(node.settings.theme))
 
@@ -42,6 +64,14 @@ def main(argv: list[str] | None = None) -> int:
                              "или закройте другой экземпляр.")
         return 1
     win = MainWindow(bridge)
+    def restore():
+        while server.hasPendingConnections():
+            client = server.nextPendingConnection()
+            client.close()
+            client.deleteLater()
+        win.restore_window()
+
+    server.newConnection.connect(restore)
     win.show()
     if args.create_session:
         bridge.call(node.create_session(args.create_session), lambda _: win.on_session_created({"code": ""}),
@@ -50,7 +80,9 @@ def main(argv: list[str] | None = None) -> int:
         bridge.call(node.join_by_code(args.join_code), lambda _: win.on_joined(),
                     lambda m: win.toast.show_message(m, "error"))
     code = app.exec()
-    bridge.stop()
+    win.shutdown()
+    server.close()
+    lock.unlock()
     return code
 
 

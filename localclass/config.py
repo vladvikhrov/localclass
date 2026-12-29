@@ -85,11 +85,12 @@ class Settings:
     enable_mdns: bool = True
     disabled_interfaces: list[str] = field(default_factory=list)
     auto_accept_files: bool = True
+    show_links_panel: bool = True
     current_session_id: str | None = None
     manual_peers: list[str] = field(default_factory=list)   # "host:port"
     advanced_logs: bool = False
     download_dir: str = ""              # пусто → storage/files внутри данных приложения
-    theme: str = "light"                # light | dark
+    theme: str = "system"               # system | light | dark
     interfaces_rules: int = 0           # версия правил, по которым уже выполнен авто-выбор интерфейсов
     eventlog_scrubbed: int = 0          # 1: из старых журналов событий вычищены тексты сообщений
     privacy_notice_seen: int = 0        # версия экрана «Что хранится на этом компьютере», которую уже показали

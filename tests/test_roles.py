@@ -38,7 +38,7 @@ async def test_student_cannot_issue_teacher_commands(cluster):
     for n in (a, b, cc):   # и у самого «взломщика» его команды не применились
         assert n.session_id == c.session_id, n.display_name
         assert not n.store.is_session_closed(c.session_id)
-        assert [ch["name"] for ch in n.store.channels(c.session_id)] == ["general", "task"]
+        assert [ch["name"] for ch in n.store.channels(c.session_id)] == ["general"]
         assert not n.store.member(c.session_id, a.device_id)["blocked"]
         roles = {m["device_id"]: m["role"] for m in n.store.members(c.session_id)}
         assert roles == {a.device_id: "teacher", b.device_id: "student", cc.device_id: "student"}
@@ -157,3 +157,34 @@ def test_commands_arriving_before_grant_apply_later(tmp_path: Path):
     assert not s.is_held(grant.event_id) and not s.is_held(channel.event_id)
     assert [ch["name"] for ch in s.channels("S")] == ["general", "домашка"]
     assert s.is_teacher("S", teacher.device_id) and s.is_teacher("S", second.device_id)
+
+
+async def test_quick_link_visibility_teacher_only_sync_restart(cluster):
+    from localclass.core.events import quick_link_key
+    c = await lesson(cluster)
+    host, pupil, third = c.nodes.values()
+    sid = c.session_id
+    url = "https://example.invalid/a"
+    other = "https://example.invalid/b"
+    await pupil.send_message(f"{url} {other}")
+    await host.send_link(url, "Материал")
+    await c.wait_consistent()
+    key = quick_link_key(sid, url)
+    with pytest.raises(PermissionDenied):
+        await pupil.set_quick_link(url, False, sid)
+    await pupil.emit(EventType.LINK_VISIBILITY, {"key": key, "visible": False})
+    await c.wait_consistent()
+    assert all(not n.store.removed_quick_links(sid) for n in c.nodes.values())
+    await c.stop("C")
+    event = await host.set_quick_link(url, False, sid)
+    assert url not in str(event.payload)
+    await c.start("C")
+    await c.connect_all()
+    await c.wait_consistent()
+    for n in c.nodes.values():
+        assert n.store.removed_quick_links(sid) == {key}
+        assert n.store.messages(sid, "general")[0]["text"] == f"{url} {other}"
+        assert n.store.links(sid)[0]["url"] == url
+    await host.set_quick_link(url, True, sid)
+    await c.wait_consistent()
+    assert all(not n.store.removed_quick_links(sid) for n in c.nodes.values())

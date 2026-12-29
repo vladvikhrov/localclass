@@ -116,15 +116,11 @@ class TransferManager:
     # ------------------------------------------------------------------ публикация / раздача
     async def share_file(self, path: str | Path, channel: str = "general") -> str:
         """Опубликовать файл в канал: считаем манифест, сохраняем хеши, создаём событие FILE_OFFERED."""
+        if channel.startswith("dm:"):
+            raise TransferError("Для личного файла выберите получателя")
         p = Path(path)
-        if not p.is_file():
-            raise TransferError(f"файл не найден: {p}")
-        size = p.stat().st_size
-        if size > self.limits.max_file_size:
-            raise TransferError(f"файл больше лимита MAX_FILE_SIZE ({self.limits.max_file_size} байт)")
-        chunk = min(self.limits.chunk_size, self.limits.max_chunk_size)
-        log.info("считаем манифест %s (%d байт)", p.name, size)
-        manifest = await asyncio.to_thread(build_manifest, p, chunk)
+        manifest = await self._prepare(p)
+        size = manifest.size
         self.node.store.save_file_chunks(manifest.file_id, manifest.chunk_hashes)
         ev = await self.node.emit(EventType.FILE_OFFERED, {**manifest.to_dict(with_hashes=False), "channel": channel})
         self.node.store.set_file_local_path(manifest.file_id, str(p.resolve()))
@@ -132,17 +128,40 @@ class TransferManager:
                                  category="files", event_id=ev.event_id)
         return manifest.file_id
 
+    async def _prepare(self, path: Path) -> Manifest:
+        sid = self.node.session_id
+        if not sid:
+            raise TransferError("Сначала войдите в урок")
+        if not path.is_file():
+            raise TransferError("Файл не найден")
+        if path.stat().st_size > self.limits.max_file_size:
+            raise TransferError("Размер файла превышает лимит")
+        chunk = min(self.limits.chunk_size, self.limits.max_chunk_size)
+        manifest = await asyncio.to_thread(build_manifest, path, chunk)
+        if self.node.session_id != sid:
+            raise TransferError("Урок изменился, отправка отменена")
+        return manifest
+
     async def send_file_to(self, peer_id: str, path: str | Path) -> str:
-        """Личная отправка: публикуем с каналом dm и напрямую предлагаем пиру (он автоматически скачает)."""
         conn = self.node.mesh.get(peer_id)
-        if conn is None:
-            raise TransferError("нет прямого соединения с получателем — передача невозможна (relay не поддерживается)")
-        file_id = await self.share_file(path, channel=f"dm:{peer_id}")
-        f = self.node.store.shared_file(file_id)
-        await conn.send(make_packet(MsgType.FILE_OFFER, self.node.device_id, {
-            "file_id": file_id, "filename": f["filename"], "size": f["size"], "chunk_size": f["chunk_size"],
-            "chunk_count": f["chunk_count"], "full_sha256": f["full_sha256"]}))
-        return file_id
+        if not conn:
+            raise TransferError("Получатель не в сети")
+        if not conn.private_files:
+            raise TransferError("Обновите LocalClass у получателя для личной передачи")
+        m = await self._prepare(Path(path))
+        data = m.to_dict(with_hashes=False)
+        self.node.store.add_private_file(self.node.session_id, self.node.device_id, peer_id, data)
+        self.node.store.save_file_chunks(m.file_id, m.chunk_hashes)
+        self.node.store.set_file_local_path(m.file_id, str(Path(path).resolve()))
+        if not await conn.send(make_packet(MsgType.FILE_OFFER, self.node.device_id, {**data, "private": True})):
+            raise TransferError("Получатель отключился. Отправьте файл ещё раз.")
+        return m.file_id
+
+    def sources(self, f: dict) -> list[str]:
+        candidates = [f["owner_id"]]
+        if not f.get("channel", "").startswith("dm:") and "session_id" in f:
+            candidates.extend(self.node.store.file_sources(f["session_id"], f["file_id"]))
+        return [peer for peer in candidates if self.node.mesh.get(peer)]
 
     def estimate_traffic(self, size: int, recipients: int) -> dict[str, Any]:
         """Предупреждение до начала (ТЗ 12.5): «Примерно N ГБ трафика»."""
@@ -154,6 +173,19 @@ class TransferManager:
         p = packet["payload"]
         file_id = str(p.get("file_id", ""))
         f = self.node.store.shared_file(file_id)
+        if p.get("private") is True:
+            if f or not conn.private_files or not self.node.session_id or conn.session_id != self.node.session_id:
+                return
+            try:
+                m = Manifest.from_dict(p)
+            except ValueError:
+                return
+            if (not m.file_id or m.size > self.limits.max_file_size or m.chunk_size > self.limits.max_chunk_size
+                    or m.chunk_count > 131072 or len(m.full_sha256) != 64):
+                return
+            m.filename = sanitize_filename(m.filename)
+            self.node.store.add_private_file(conn.session_id, conn.device_id, self.node.device_id, m.to_dict(False))
+            f = self.node.store.shared_file(file_id)
         if not f:
             # событие FILE_OFFERED ещё не дошло — попросим sync и подождём
             await self.node.sync.request_sync(conn)
@@ -164,6 +196,8 @@ class TransferManager:
                     break
         if not f:
             await conn.send(make_packet(MsgType.FILE_REJECT, self.node.device_id, {"file_id": file_id, "reason": "UNKNOWN_FILE"}))
+            return
+        if f["owner_id"] != conn.device_id or f["session_id"] != self.node.session_id:
             return
         self.node.bus.publish("file.offer", {"file_id": file_id, "from": conn.device_id, "filename": f["filename"], "size": f["size"]})
         if self.node.settings.auto_accept_files:
@@ -180,7 +214,8 @@ class TransferManager:
     # ------------------------------------------------------------------ приём (pull)
     async def download(self, file_id: str) -> str:
         f = self.node.store.shared_file(file_id)
-        if not f or f["deleted"]:
+        if (not f or f["deleted"] or f["session_id"] != self.node.session_id
+                or (f["channel"].startswith("dm:") and f["channel"] != "dm:" + self.node.device_id)):
             raise TransferError("файл неизвестен или удалён")
         if f["owner_id"] == self.node.device_id:
             raise TransferError("это ваш собственный файл")
@@ -188,7 +223,10 @@ class TransferManager:
             raise TransferError("файл больше лимита MAX_FILE_SIZE")
         existing = self.node.store.find_transfer(file_id, "in")
         if existing and existing["status"] == "done":
-            raise TransferError("файл уже получен")
+            if f["local_path"] and Path(f["local_path"]).is_file():
+                raise TransferError("файл уже получен")
+            self.node.store.update_transfer(existing["transfer_id"], status="queued", received_chunks="",
+                                            final_path=None, error=None)
         if existing and existing["transfer_id"] in self._tasks and not self._tasks[existing["transfer_id"]].done():
             return existing["transfer_id"]
         if existing:
@@ -208,14 +246,26 @@ class TransferManager:
         return t["transfer_id"]
 
     async def _on_peer_connected(self, conn: "PeerConnection") -> None:
-        """Возобновление незавершённых приёмов от этого владельца после реконнекта."""
+        """Возобновляем загрузку при появлении любого подходящего источника."""
         for t in self.node.store.transfers():
-            if t["direction"] == "in" and t["peer_id"] == conn.device_id and t["status"] in ("paused", "queued", "active"):
+            if t["direction"] == "in" and t["status"] in ("paused", "queued", "active"):
+                f = self.node.store.shared_file(t["file_id"])
+                if not f or f["session_id"] != self.node.session_id or conn.device_id not in self.sources(f):
+                    continue
                 if t["transfer_id"] not in self._tasks or self._tasks[t["transfer_id"]].done():
                     try:
                         await self.download(t["file_id"])
                     except TransferError as e:
                         log.info("авто-возобновление %s: %s", t["filename"], e)
+
+    async def source_available(self, file_id: str, peer_id: str) -> None:
+        """A new replica can appear after the connection was established."""
+        t = self.node.store.find_transfer(file_id, "in")
+        if not t or t["status"] != "paused" or t["session_id"] != self.node.session_id:
+            return
+        f = self.node.store.shared_file(file_id)
+        if f and not f["deleted"] and peer_id in self.sources(f):
+            await self.download(file_id)
 
     def _fail(self, t: dict[str, Any], reason: str, status: str = "failed") -> None:
         log.warning("приём %s: %s (%s)", t["filename"], reason, status)
@@ -234,22 +284,40 @@ class TransferManager:
         t = self.node.store.get_transfer(transfer_id)
         if not t:
             return
-        owner = t["peer_id"]
+        tried = set()
+        reason = "нет прямого соединения с источником файла"
         for attempt in range(12):
-            addr = self.node.mesh.best_address(owner)
-            if not addr or not self.node.mesh.get(owner):
-                self._fail(t, "нет прямого соединения с владельцем файла — передача невозможна (relay не поддерживается)", "paused")
+            f = self.node.store.shared_file(t["file_id"])
+            if not f or f["deleted"] or f["session_id"] != self.node.session_id:
+                self._fail(t, "Файл недоступен в этом уроке")
                 return
+            owner = next((p for p in self.sources(f) if p not in tried), None)
+            if not owner:
+                self._fail(t, reason, "paused")
+                return
+            addr = self.node.mesh.best_address(owner)
+            if not addr:
+                tried.add(owner)
+                continue
+            self.node.store.update_transfer(transfer_id, peer_id=owner)
+            t = self.node.store.get_transfer(transfer_id)
             async with self._in_sem:
                 try:
                     result = await self._download_once(t, addr)
                 except (ConnectionClosed, asyncio.TimeoutError, OSError) as e:
-                    self._fail(t, f"связь потеряна: {e or 'timeout'} — будет продолжено при восстановлении", "paused")
-                    return
-                except (ProtocolError, TransferError) as e:
+                    reason = f"связь потеряна: {e or 'timeout'} — будет продолжено при восстановлении"
+                    tried.add(owner)
+                    continue
+                except (ProtocolError, TransferError, ValueError) as e:
+                    if any(p not in tried and p != owner for p in self.sources(f)):
+                        tried.add(owner)
+                        continue
                     self._fail(t, str(e))
                     return
             if result == "busy":
+                if any(p not in tried and p != owner for p in self.sources(f)):
+                    tried.add(owner)
+                    continue
                 self.node.store.update_transfer(transfer_id, status="queued", error="владелец занят, ждём очередь")
                 self.node.bus.publish("transfer.queued", {"transfer_id": transfer_id, "filename": t["filename"]})
                 await asyncio.sleep(BUSY_RETRY)
@@ -285,7 +353,7 @@ class TransferManager:
             if pkt["message_type"] != MsgType.FILE_OFFER:
                 raise ProtocolError(f"неожиданный пакет {pkt['message_type']}")
             manifest = Manifest.from_dict(pkt["payload"])
-            if manifest.size != t["size"] or manifest.full_sha256 != t["full_sha256"] or manifest.chunk_size != t["chunk_size"]:
+            if manifest.file_id != t["file_id"] or manifest.size != t["size"] or manifest.full_sha256 != t["full_sha256"] or manifest.chunk_size != t["chunk_size"]:
                 raise TransferError("манифест не совпадает с объявленным файлом")
             if not manifest.chunk_hashes:
                 raise TransferError("манифест без хешей чанков")
@@ -301,6 +369,8 @@ class TransferManager:
             if storage_usage(self.node.paths.files) + manifest.size > self.limits.max_storage_size:
                 raise TransferError("превышен MAX_STORAGE_SIZE хранилища принятых файлов")
             # resume: проверяем целостность уже лежащих чанков (после перезапуска доверяем только хешам)
+            if not temp.exists():
+                bitmap = Bitmap(manifest.chunk_count)
             if temp.exists() and bitmap.received():
                 good = set(await asyncio.to_thread(verify_existing_chunks, temp, manifest))
                 bitmap = Bitmap(manifest.chunk_count)
@@ -375,13 +445,22 @@ class TransferManager:
                 temp.unlink(missing_ok=True)
                 self.node.store.update_transfer(tid, received_chunks="")
                 raise TransferError("полный SHA-256 не совпал — файл отброшен")
+            f = self.node.store.shared_file(t["file_id"])
+            if f["session_id"] != self.node.session_id or f["deleted"]:
+                raise TransferError("Файл больше недоступен в этом уроке")
+            self.node.store.save_file_chunks(t["file_id"], manifest.chunk_hashes)
             final = unique_path(self.node.paths.files, t["filename"])
             atomic_move(temp, final)
             self.node.store.update_transfer(tid, status="done", final_path=str(final), error=None)
             self.node.store.set_file_local_path(t["file_id"], str(final))
             self._publish_progress(t, prog, "in", t["peer_id"], force=True)
-            await _send_json(ch, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid, "ok": True}))
-            await self.node.emit(EventType.FILE_COMPLETED, {"file_id": t["file_id"], "from": t["peer_id"], "filename": t["filename"]})
+            try:
+                await _send_json(ch, make_packet(MsgType.FILE_FINISH, self.node.device_id, {"transfer_id": tid, "ok": True}))
+            except (ConnectionClosed, OSError):
+                log.info("Подтверждение не доставлено, файл уже сохранён")
+            if not f["channel"].startswith("dm:") and self.node.session_id == t["session_id"]:
+                await self.node.emit(EventType.FILE_COMPLETED, {"file_id": t["file_id"], "from": t["peer_id"],
+                                                               "filename": t["filename"], "available": True})
             self.node.eventlog.write(EventType.FILE_COMPLETED, f"получен файл {final.name} ({manifest.size} байт)", category="files")
             self.node.bus.publish("transfer.done", {"transfer_id": tid, "file_id": t["file_id"], "path": str(final),
                                                     "filename": final.name})
@@ -397,7 +476,11 @@ class TransferManager:
         file_id = str(p.get("file_id", ""))
         f = self.node.store.shared_file(file_id)
         try:
-            if not f or not f.get("local_path") or not Path(f["local_path"]).is_file():
+            if (not f or f["deleted"] or not self.node.session_id or f["session_id"] != self.node.session_id
+                    or p.get("session_id") != f["session_id"]
+                    or (f["channel"].startswith("dm:") and
+                        (f["owner_id"] != self.node.device_id or f["channel"] != "dm:" + peer_id))
+                    or not f.get("local_path") or not Path(f["local_path"]).is_file()):
                 await _send_json(ch, make_packet(MsgType.FILE_REJECT, self.node.device_id, {"reason": "NOT_FOUND"}))
                 return
             if self._out_active >= self.limits.max_concurrent_outgoing:
@@ -484,6 +567,9 @@ class TransferManager:
                         off, ln = chunk_range(idx, f["size"], f["chunk_size"])
                         fh.seek(off)
                         data = fh.read(ln)
+                        if (self.node.session_id != f["session_id"] or self.node.store.shared_file(f["file_id"])["deleted"]
+                                or idx >= len(hashes) or sha256_hex(data) != hashes[idx]):
+                            raise ProtocolError("Раздача остановлена: файл изменился или больше недоступен")
                         if not await self.node.faults.outbound(self.node.device_id, peer_id):
                             continue   # fault injection: чанк «потерян», получатель запросит повторно
                         await ch.write_frame(FRAME_BINARY + IDX.pack(idx) + data)   # drain() = backpressure

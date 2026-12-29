@@ -24,7 +24,7 @@ from ..net.mesh import Mesh, PeerConnection, PeerInfo
 from ..net.protocol import MsgType, make_packet
 from ..testing.faults import FaultInjector
 from .dmcrypto import seal
-from .events import Event, EventType, new_id, verify_event
+from .events import Event, EventType, new_id, quick_link_key, verify_event
 from .gossip import Gossip
 from .identity import Identity
 from .session import (SEEN_TTL, check_pin, generate_pin, is_expired, new_session, normalize_code,
@@ -255,6 +255,8 @@ class Node:
         new = self.store.insert_remote_event(ev)
         if new:
             self._on_event_applied(ev, local=False)
+            if ev.type == EventType.FILE_COMPLETED and ev.payload.get("available") is True:
+                await self.transfers.source_available(str(ev.payload.get("file_id", "")), ev.device_id)
             await self.gossip.forward(ev, exclude=src_device)
         return new
 
@@ -337,7 +339,6 @@ class Node:
         await self.emit(EventType.SESSION_CREATED, s)
         self.store.set_local_pin_hash(s["session_id"], pin_digest)
         await self.emit(EventType.USER_JOINED, self._joined_payload("teacher"))
-        await self.emit(EventType.CHANNEL_CREATED, {"channel": "task", "title": "Задания"})
         await self._session_changed()
         log.info("создан урок «%s», код %s", s["name"], s["code"])
         return {**(self.current_session() or s), "teacher_pin": pin}
@@ -651,6 +652,8 @@ class Node:
             channel = f"dm:{':'.join(sorted([self.device_id, to]))}"
         self._require_channel_open(channel)
         mid = new_id()
+        if not to and channel.startswith("dm:"):
+            raise PermissionDenied("Выберите получателя личного сообщения")
         if not to:
             return await self.emit(EventType.MESSAGE_CREATED,
                                    {"message_id": mid, "channel": channel, "text": text[:16000], "kind": kind})
@@ -668,6 +671,13 @@ class Node:
         if not (self.is_teacher or (row and row[0] == self.device_id)):
             raise PermissionDenied("удалять чужие сообщения может только преподаватель")
         return await self.emit(EventType.MESSAGE_DELETED, {"message_id": message_id})
+
+    async def set_quick_link(self, url: str, visible: bool, session_id: str) -> Event:
+        self._require_teacher()
+        if not self.session_id or self.session_id != session_id:
+            raise PermissionDenied("Урок сменился. Проверьте список ссылок.")
+        return await self.emit(EventType.LINK_VISIBILITY,
+                               {"key": quick_link_key(session_id, url), "visible": visible})
 
     async def send_link(self, url: str, title: str = "", channel: str = "general") -> Event:
         url = url.strip()
@@ -697,7 +707,9 @@ class Node:
 
     async def delete_file(self, file_id: str) -> Event:
         f = self.store.shared_file(file_id)
-        if not (self.is_teacher or (f and f["owner_id"] == self.device_id)):
+        if not f or f["session_id"] != self.session_id or f["channel"].startswith("dm:"):
+            raise PermissionDenied("Выберите общий файл текущего урока")
+        if not (self.is_teacher or f["owner_id"] == self.device_id):
             raise PermissionDenied("удалять чужие файлы может только преподаватель")
         return await self.emit(EventType.FILE_DELETED, {"file_id": file_id})
 
@@ -770,7 +782,7 @@ class Node:
             self.paths.set_download_dir("")
 
     def set_theme(self, theme: str) -> None:
-        self.settings.theme = theme if theme in ("light", "dark") else "light"
+        self.settings.theme = theme if theme in ("light", "dark", "system") else "system"
         self.save_settings()
         self.bus.publish("settings.theme", {"theme": self.settings.theme})
 

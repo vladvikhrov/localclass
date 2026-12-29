@@ -51,9 +51,11 @@ def gui(qapp, tmp_path):
         return node, bridge, win
     yield make
     for bridge, win in made:
-        win.timer.stop()
+        win.shutdown()
         win.close()
-        bridge.stop()
+        win.deleteLater()
+    from PySide6.QtCore import QEvent
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def pump(app, seconds: float = 0.6) -> None:
@@ -390,3 +392,176 @@ def test_privacy_notice_shown_once(qapp, gui):
     from localclass.config import Settings
     from localclass.privacy import NOTICE_VERSION
     assert Settings.load(node.paths.settings_file).privacy_notice_seen == NOTICE_VERSION
+
+
+def test_sidebar_keeps_drafts_and_recipient(qapp, gui):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QListWidgetItem
+    from localclass.ui.app.main_window import TAB_LINKS
+
+    node, bridge, win = gui("Учитель")
+    pump(qapp)
+    win.login_page.create_session()
+    wait_for(qapp, lambda: win.channel_list.count() == 1)
+    win.on_channel_selected(win.channel_list.item(0))
+    assert win.channel_list.item(0).text() == "Общий чат"
+    win.msg_input.setPlainText("общий черновик")
+    peer = QListWidgetItem("Участник")
+    peer.setData(Qt.UserRole, "student")
+    win.open_dm(peer)
+    assert not win.msg_input.toPlainText()
+    win.msg_input.setPlainText("только лично")
+    win.refresh_channels()
+    assert win.dm_peer == "student" and win.channel.startswith("dm:")
+    assert win.channel_list.currentRow() == -1
+    win.nav[TAB_FILES].click()
+    assert win.tabs.currentIndex() == TAB_FILES
+    win.nav[TAB_LINKS].click()
+    assert win.tabs.currentIndex() == TAB_CHAT and win.links_panel.isVisible()
+    win.on_channel_selected(win.channel_list.item(0))
+    assert win.dm_peer is None and win.channel == "general"
+    assert win.msg_input.toPlainText() == "общий черновик"
+    win.open_dm(peer)
+    assert win.msg_input.toPlainText() == "только лично"
+    assert "Лично" in win.recipient.text()
+    bridge.call(node.close_session())
+    wait_for(qapp, lambda: not node.session_id and not win.msg_input.toPlainText())
+    assert not win._drafts
+
+
+def test_window_close_keeps_core_alive(qapp, gui, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    node, bridge, win = gui("Тест")
+    pump(qapp)
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: False))
+    win.close()
+    assert win.isMinimized() and node.started and win.timer.isActive()
+    win.restore_window()
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+    win.close()
+    assert win.isHidden() and node.started and win.timer.isActive()
+    win.restore_window()
+    assert win.isVisible() and not win.isMinimized()
+    win.request_exit()
+    assert not node.started and not win.timer.isActive()
+
+
+def test_theme_follows_system_unless_overridden(qapp, gui, monkeypatch):
+    from localclass.ui.app import style
+
+    node, bridge, win = gui("Тест")
+    assert win.theme_box.currentData() == "system"
+    monkeypatch.setattr(style, "resolved_theme", lambda t: "dark" if t == "system" else t)
+    win._system_theme_changed(None)
+    assert DARK["bg"] in qapp.styleSheet()
+    win.apply_theme("light")
+    win._system_theme_changed(None)
+    assert LIGHT["bg"] in qapp.styleSheet()
+
+
+def test_exit_cancel_preserves_lesson(qapp, gui):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox
+
+    node, bridge, win = gui("Тьютор")
+    pump(qapp)
+    win.privacy_dialog.accept()
+    win.login_page.create_session()
+    wait_for(qapp, lambda: win.channel_list.count() == 1)
+    sid = node.session_id
+
+    def choose(text):
+        box = qapp.activeModalWidget()
+        assert isinstance(box, QMessageBox)
+        next(btn for btn in box.buttons() if btn.text() == text).click()
+
+    QTimer.singleShot(0, lambda: choose("Отмена"))
+    win.request_exit()
+    assert node.started and win.timer.isActive() and node.session_id == sid
+    QTimer.singleShot(0, lambda: choose("Выйти из приложения"))
+    win.request_exit()
+    assert not node.started and not win.timer.isActive()
+
+
+def test_navigation_buttons_participants_and_links(qapp, gui):
+    from localclass.ui.app.main_window import TAB_LINKS
+
+    node, bridge, win = gui("Учитель")
+    pump(qapp)
+    win.privacy_dialog.accept()
+    win.login_page.create_session()
+    wait_for(qapp, lambda: win.channel_list.count() == 1)
+    win.resize(1024, 768)
+    win.nav[TAB_CHAT].click()
+    pump(qapp, 0.3)
+    for idx in (TAB_CHAT, TAB_FILES):
+        btn = win.nav[idx]
+        assert btn.isVisible() and not btn.icon().isNull() and btn.text()
+        assert btn.height() >= 40
+    assert win.nav[TAB_CHAT].isChecked()
+    assert win.member_list.parentWidget() is win.sidebar
+    assert win.member_list.y() > win.nav[TAB_FILES].y()
+    assert win.links_panel.isVisible() and win.links_panel.parentWidget() is win.chat_split
+    assert win.chat_split.indexOf(win.links_panel) == 1
+    win.msg_input.setPlainText("тест")
+    win.hide_links.click()
+    assert not win.links_panel.isVisible() and win.nav[TAB_LINKS].isVisible()
+    assert not Settings.load(node.paths.settings_file).show_links_panel
+    win.nav[TAB_LINKS].click()
+    assert win.links_panel.isVisible() and win.msg_input.toPlainText() == "тест"
+    assert Settings.load(node.paths.settings_file).show_links_panel
+    for text in ("Одна строка", "Первая строка\nВторая строка"):
+        win.msg_input.setPlainText(text)
+        pump(qapp, 0.1)
+        centers = [w.geometry().center().y() for w in (win.attach_btn, win.msg_input, win.send_btn)]
+        assert max(centers) == min(centers), centers
+    win.nav[TAB_FILES].click()
+    assert win.nav[TAB_FILES].isChecked() and win.tabs.currentIndex() == TAB_FILES
+    win.resize(819, 614)
+    win.nav[TAB_CHAT].click()
+    pump(qapp, 0.3)
+    assert not win.links_panel.isVisible() and win.nav[TAB_LINKS].isVisible()
+    win.nav[TAB_LINKS].click()
+    assert win.links_panel.isVisible() and win.links_panel.parentWidget() is win.links_page
+    win.nav[TAB_CHAT].click()
+    win.resize(1366, 768)
+    pump(qapp, 0.3)
+    assert win.links_panel.isVisible() and win.links_panel.parentWidget() is win.chat_split
+    assert win.send_btn.isVisible() and win.member_list.isVisible()
+
+
+def test_quick_link_remove_one_restore_and_avatar(qapp, gui):
+    node, bridge, win = gui("Мира")
+    pump(qapp)
+    win.privacy_dialog.accept()
+    win.login_page.create_session()
+    wait_for(qapp, lambda: win.channel_list.count() == 1)
+    win.nav[TAB_CHAT].click()
+    url = "https://example.invalid/a"
+    other = "https://example.invalid/b"
+    win.msg_input.setPlainText(f"{url} {other}")
+    win.send_message()
+    wait_for(qapp, lambda: len(win._link_cards) == 2)
+    avatar = win._avatars[node.device_id]
+    assert avatar in win.member_list.item(0).text()
+    assert avatar in win.messages_view.toPlainText()
+    next(card for card in win._link_cards if card.url == url).quick_btn.click()
+    wait_for(qapp, lambda: [card.url for card in win._link_cards] == [other])
+    assert url in win.messages_view.toPlainText()
+    win.refresh_links()
+    assert len(win._link_cards) == 1
+    win.removed_links.click()
+    assert [card.url for card in win._link_cards] == [url]
+    win._link_cards[0].quick_btn.click()
+    wait_for(qapp, lambda: len(win._link_cards) == 2)
+    assert win.removed_links.isHidden()
+
+
+def test_avatars_unique_and_repeatable():
+    from localclass.ui.app.main_window import lesson_avatars
+    ids = [str(i) for i in range(80)]
+    icons = lesson_avatars("class", ids)
+    assert len(set(icons.values())) == len(ids)
+    assert icons == lesson_avatars("class", ids)
+    assert icons["1"] == lesson_avatars("class", ids[:4])["1"]

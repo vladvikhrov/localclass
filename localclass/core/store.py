@@ -464,7 +464,7 @@ class Store:
     # Роль не заявляется, а вычисляется: преподаватели — создатель урока (его SESSION_CREATED подписан ключом
     # teacher_public_key) и те, кому преподаватель выдал права TEACHER_GRANT. Правило применяет каждый узел,
     # поэтому изменённый клиент может разослать команду, но её никто не выполнит.
-    TEACHER_ONLY = {EventType.CHANNEL_CREATED, EventType.CHANNEL_CLOSED, EventType.SESSION_CLOSED,
+    TEACHER_ONLY = {EventType.LINK_VISIBILITY, EventType.CHANNEL_CREATED, EventType.CHANNEL_CLOSED, EventType.SESSION_CLOSED,
                     EventType.PERMISSIONS_UPDATED, EventType.TEACHER_GRANT}
 
     def is_teacher(self, session_id: str, device_id: str) -> bool:
@@ -715,6 +715,31 @@ class Store:
                 (session_id, f"%{text}%", self.device_id, limit)).fetchall()
             return [dict(r) for r in rows]
 
+    def removed_quick_links(self, session_id: str) -> set[str]:
+        """Последняя команда преподавателя для каждого адреса в данном уроке."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT e.payload FROM events e JOIN teachers t ON t.session_id=e.session_id "
+                "AND t.device_id=e.device_id WHERE e.session_id=? AND e.type=? "
+                "ORDER BY e.lamport, e.device_id, e.event_id", (session_id, EventType.LINK_VISIBILITY))
+            removed = set()
+            for row in rows:
+                p = json.loads(row[0])
+                key = p.get("key")
+                if not isinstance(key, str) or not isinstance(p.get("visible"), bool):
+                    continue
+                if p["visible"]:
+                    removed.discard(key)
+                else:
+                    removed.add(key)
+            return removed
+
+    def first_join_order(self, session_id: str) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self.db.execute(
+                "SELECT device_id FROM events WHERE session_id=? AND type=? GROUP BY device_id "
+                "ORDER BY MIN(timestamp), device_id", (session_id, EventType.USER_JOINED))]
+
     def links(self, session_id: str, limit: int = 500) -> list[dict]:
         with self._lock:
             rows = self.db.execute(
@@ -741,12 +766,31 @@ class Store:
                                 (session_id, device_id)).fetchone()
             return dict(r) if r else None
 
+    def add_private_file(self, sid: str, owner: str, recipient: str, manifest: dict) -> None:
+        """Only the two endpoints store this descriptor. Never append it to the event log."""
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO shared_files (file_id,session_id,owner_id,channel,filename,size,chunk_size,"
+                "chunk_count,full_sha256,lamport,timestamp) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (manifest["file_id"], sid, owner, "dm:" + recipient, manifest["filename"], manifest["size"],
+                 manifest["chunk_size"], manifest["chunk_count"], manifest["full_sha256"],
+                 self.db.execute("SELECT COALESCE(MAX(lamport),0)+1 FROM shared_files WHERE session_id=?",
+                                 (sid,)).fetchone()[0], time.time()))
+
+    def file_sources(self, sid: str, file_id: str) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self.db.execute(
+                "SELECT DISTINCT device_id FROM events WHERE session_id=? AND type=? "
+                "AND json_extract(payload,'$.file_id')=? AND json_extract(payload,'$.available')=1",
+                (sid, EventType.FILE_COMPLETED, file_id))]
+
     def shared_files(self, session_id: str) -> list[dict]:
         with self._lock:
             return [dict(r) for r in self.db.execute(
                 "SELECT f.*, COALESCE(mb.display_name,'') AS owner_name FROM shared_files f"
                 " LEFT JOIN members mb ON mb.session_id=f.session_id AND mb.device_id=f.owner_id"
-                " WHERE f.session_id=? AND f.deleted=0 ORDER BY f.lamport DESC", (session_id,))]
+                " WHERE f.session_id=? AND f.deleted=0 AND (f.channel NOT LIKE 'dm:%' OR f.owner_id=?"
+                " OR f.channel=?) ORDER BY f.lamport DESC", (session_id, self.device_id, "dm:" + self.device_id))]
 
     def shared_file(self, file_id: str) -> dict | None:
         with self._lock:

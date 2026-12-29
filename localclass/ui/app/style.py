@@ -23,10 +23,10 @@ LIGHT = {
 }
 
 DARK = {
-    "bg": "#0d1117", "surface": "#161b22", "surface_alt": "#21262d", "border": "#30363d",
+    "bg": "#0b1019", "surface": "#131c29", "surface_alt": "#21262d", "border": "#2b384b",
     "border_soft": "#272c33", "border_strong": "#484f58", "text": "#e6edf3", "text_muted": "#9198a1",
     "primary": "#2f81f7", "primary_hover": "#4a92f8", "primary_pressed": "#1f6feb",
-    "accent": "#3fb950", "accent_hover": "#56c766", "danger": "#f85149", "danger_hover": "#ff6a61",
+    "accent": "#66ecd0", "accent_hover": "#56c766", "danger": "#f85149", "danger_hover": "#ff6a61",
     "warning_bg": "#3b2f12", "warning_border": "#9e6a03", "selection": "#1f3b5c", "disabled": "#6e7681",
     "disabled_bg": "#21262d", "drop_bg": "#12171e", "on_accent": "#ffffff",
     "control_button": "#2d343d", "control_button_border": "#495059",
@@ -39,8 +39,23 @@ FONT_H1 = 20
 FONT_CODE = 30
 
 
+def resolved_theme(theme: str) -> str:
+    if theme != "system":
+        return theme
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication, QPalette
+
+    app = QGuiApplication.instance()
+    if not app:
+        return "light"
+    scheme = app.styleHints().colorScheme()
+    if scheme == Qt.ColorScheme.Unknown:
+        return "dark" if app.style().standardPalette().color(QPalette.Window).lightness() < 128 else "light"
+    return "dark" if scheme == Qt.ColorScheme.Dark else "light"
+
+
 def palette(theme: str) -> dict[str, str]:
-    return DARK if theme == "dark" else LIGHT
+    return DARK if resolved_theme(theme) == "dark" else LIGHT
 
 
 _ICON_DIR: Path | None = None
@@ -95,7 +110,7 @@ def arrow_icon(direction: str, theme: str) -> str:
 
 
 def link_color(theme: str) -> str:
-    return palette(theme)["primary"]
+    return "#89caff" if resolved_theme(theme) == "dark" else LIGHT["primary"]
 
 
 def rich_text_css(theme: str) -> str:
@@ -107,6 +122,7 @@ def rich_text_css(theme: str) -> str:
 
 
 def qss(theme: str = "light") -> str:
+    theme = resolved_theme(theme)
     c = palette(theme)
     try:
         arrow_down = arrow_icon("down", theme)
@@ -124,6 +140,7 @@ QWidget {{
 QLabel {{ background: transparent; }}
 QLabel#h1 {{ font-size: {FONT_H1}px; font-weight: 600; }}
 QLabel#h2 {{ font-size: {FONT_H2}px; font-weight: 600; }}
+QLabel#recipient {{ color: {c['accent']}; font-size: 15px; font-weight: 600; }}
 QLabel#muted {{ color: {c['text_muted']}; }}
 QLabel#sessionCode {{ font-size: {FONT_CODE}px; font-weight: 700; letter-spacing: 3px; color: {c['primary']}; }}
 QLabel#pill {{
@@ -165,17 +182,45 @@ QPushButton#dangerButton:pressed {{ background-color: {c['danger_hover']}; }}
 
 /* скрепка — квадрат 40×40, «Отправить» — не меньше 100×40 (ТЗ v1.3, 4.1).
    Размеры заданы в QSS, а не setFixedSize: при масштабе 125–150 % Qt увеличит их вместе со шрифтом. */
-QPushButton#iconButton {{ font-size: {FONT_H2}px; padding: 2px; min-width: 40px; min-height: 40px; }}
-QPushButton#sendButton {{
-    background-color: {c['primary']}; border: 1px solid {c['primary']}; color: {c['on_accent']};
-    font-weight: 600; padding: 8px 18px; min-width: 100px; min-height: 40px;
+QFrame#composer {{
+    background-color: {c['surface']}; border: 1px solid {c['border_strong']}; border-radius: 26px;
 }}
-QPushButton#sendButton:hover {{ background-color: {c['primary_hover']}; border-color: {c['primary_hover']}; }}
+QPushButton#iconButton {{
+    background-color: {c['selection']}; color: {c['text']}; border: none; border-radius: 20px;
+    font-size: 19px; padding: 0; min-width: 40px; min-height: 40px;
+}}
+QPushButton#iconButton:hover, QPushButton#iconButton:focus {{ background-color: {c['border_strong']}; }}
+QPushButton#sendButton {{
+    background-color: {c['accent']}; border: 1px solid {c['accent']}; color: {c['bg'] if theme == 'dark' else '#ffffff'};
+    font-weight: 600; padding: 0 15px; border: none; border-radius: 20px; min-width: 100px; min-height: 40px;
+}}
+QPushButton#sendButton:hover {{ background-color: {c['accent_hover']}; border-color: {c['accent_hover']}; }}
 QPushButton#sendButton:pressed {{ background-color: {c['primary_pressed']}; }}
 QPushButton#sendButton:disabled {{
     background-color: {c['disabled_bg']}; border-color: {c['disabled_bg']}; color: {c['disabled']};
 }}
 
+QWidget#navigation {{ background: {c['surface']}; }}
+QPushButton#mainNav {{
+    text-align: left; padding: 8px 12px; min-height: 28px;
+    background-color: {c['surface_alt']}; color: {c['text']};
+    border: 1px solid {c['border_strong']}; border-radius: 7px;
+    font-weight: 600; font-size: 16px;
+}}
+QPushButton#mainNav:hover {{ background-color: {c['selection']}; border-color: {c['accent']}; }}
+QPushButton#mainNav:checked {{
+    background-color: {c['selection']}; border: 1px solid {c['accent']}; border-left: 4px solid {c['accent']};
+}}
+QPushButton#navItem {{
+    text-align: left; padding: 5px 9px; min-height: 23px; border: 1px solid transparent;
+    background: {c['surface']}; color: {c['text']};
+}}
+QPushButton#navItem:checked, QPushButton#navItem:hover {{
+    background: {c['selection']}; border-left: 3px solid {c['accent']};
+}}
+QPushButton#linkAction {{
+    padding: 4px 6px; min-height: 25px; font-size: 13px;
+}}
 QPushButton#roleTab {{
     background-color: transparent; border: 1px solid {c['border']}; border-radius: 6px;
     padding: 10px 20px; font-size: {FONT_H2}px; font-weight: 600; color: {c['text_muted']};
@@ -208,6 +253,10 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBo
 }}
 QLineEdit:disabled, QTextEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
     background-color: {c['disabled_bg']}; color: {c['disabled']};
+}}
+QTextEdit#composeText, QTextEdit#composeText:focus {{
+    background: transparent; padding: 10px 0; min-height: 18px;
+    border: none; border-radius: 0; font-size: 14px;
 }}
 QLineEdit#bigInput {{ font-size: {FONT_H2}px; }}
 QLineEdit#pinInput {{ font-size: {FONT_H2}px; font-weight: 700; letter-spacing: 4px; }}
@@ -292,6 +341,10 @@ QScrollArea#plainScroll > QWidget > QWidget {{ background-color: transparent; }}
 QListWidget, QTableWidget, QTextBrowser {{
     background-color: {c['surface']}; border: 1px solid {c['border_soft']}; border-radius: 8px;
 }}
+QListWidget#participants {{ font-size: 15px; }}
+QListWidget#participants::item {{ padding: 8px 6px; }}
+QListWidget#channels {{ border: none; }}
+QListWidget#channels::item:selected {{ border-left: 3px solid {c['accent']}; }}
 QListWidget::item {{ padding: 6px 8px; border-radius: 4px; }}
 QListWidget::item:hover {{ background-color: {c['surface_alt']}; }}
 QListWidget::item:selected {{ background-color: {c['selection']}; color: {c['text']}; }}

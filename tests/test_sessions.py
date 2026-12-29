@@ -133,8 +133,8 @@ async def test_no_default_pin(cluster):
     assert s2["teacher_pin"] == "4242"
 
 
-async def test_new_session_has_general_and_task_channels(cluster):
-    """Новый урок сразу содержит #general и #task, и ученики получают оба канала по sync."""
+async def test_new_session_starts_with_general_only(cluster):
+    """В начале один канал. Учитель может добавить ещё один."""
     c = await cluster(["A", "B"])
     s = await c.nodes["A"].create_session("Урок", 60)
     c.session_id = s["session_id"]
@@ -142,4 +142,7 @@ async def test_new_session_has_general_and_task_channels(cluster):
     await c.connect_all()
     await c.wait_consistent()
     for n in ("A", "B"):
-        assert [ch["name"] for ch in c.nodes[n].store.channels(c.session_id)] == ["general", "task"]
+        assert [ch["name"] for ch in c.nodes[n].store.channels(c.session_id)] == ["general"]
+    await c.nodes["A"].create_channel("task")
+    await c.wait_consistent()
+    assert [ch["name"] for ch in c.nodes["B"].store.channels(c.session_id)] == ["general", "task"]
