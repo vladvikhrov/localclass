@@ -197,7 +197,7 @@ async def test_legacy_client_never_falls_back_to_public(cluster, tmp_path):
 
     c, a, b, student = await _three_peers(cluster)
     src = tmp_path / "личное.txt"
-    src.write_text("тест")
+    src.write_text("тест", encoding="utf-8")
     a.mesh.get(b.device_id).private_files = False
     with pytest.raises(TransferError, match="Обновите"):
         await a.transfers.send_file_to(b.device_id, src)
